@@ -1,4 +1,4 @@
 __pycache__/
 *.pyc
-dotfiles-*.tar.gz
+# dotfiles-*.tar.gz
 .luciole-transfer-*
