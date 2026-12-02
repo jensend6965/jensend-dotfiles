@@ -2,17 +2,24 @@
 order = [ "default" ]
 
     [bar.default]
-    background_opacity = 0.84999998100101948
-    capsule_radius = "auto"
-    center = [ "taskbar" ]
+    background_opacity = 0.69999998435378075
+    capsule_radius = 0
+    center = [ "workspaces", "notifications" ]
     concave_edge_corners = false
-    end = [ "summary_2", "tray", "clock", "notifications" ]
-    font_family = "Maple Mono Normal"
-    margin_ends = 650
+    end = [ "summary_2", "tray", "clock" ]
+    font_family = "JetBrainsMono NF"
+    margin_ends = 0
+    radius = 0
     radius_top_left = 0
     radius_top_right = 0
     start = [ "bar", "active_window", "audio_visualizer" ]
     widget_spacing = 10
+
+[battery.device."/org/freedesktop/UPower/devices/keyboard_hidpp_battery_1"]
+warning_threshold = 20
+
+[battery.device."/org/freedesktop/UPower/devices/mouse_hidpp_battery_0"]
+warning_threshold = 20
 
 [[control_center.shortcuts]]
 type = "power_profile"
@@ -39,13 +46,24 @@ enabled = false
 background_opacity = 0.84999998100101948
 concave_edge_corners = false
 cross_axis_padding = 4
-enabled = false
+enabled = true
 icon_size = 44
 inactive_opacity = 0.9499999787658453
 launcher_position = "start"
 magnification_scale = 1.5000000074505806
 main_axis_padding = 10
-pinned = [ "thunar", "firefox", "equibop", "steam", "spotify-launcher", "dev.zed.Zed" ]
+pinned = [
+    "dev.noctalia.luciole",
+    "app.zen_browser.zen",
+    "steam",
+    "discord",
+    "com.spotify.Client",
+    "kitty",
+    "dev.zed.Zed",
+    "md.obsidian.Obsidian",
+    "herdr-app"
+]
+radius = 8
 radius_bottom_left = 0
 radius_bottom_right = 0
 show_dots = true
@@ -56,7 +74,7 @@ address = "Ho Chi Minh"
 [lockscreen_widgets]
 enabled = false
 schema_version = 2
-widget_order = [ "lockscreen-login-box@Virtual-virtual-xdp-kde-discord", "lockscreen-login-box@DP-2" ]
+widget_order = [ "lockscreen-login-box@Virtual-virtual-xdp-kde-discord", "lockscreen-login-box@DP-2", "lockscreen-login-box@WL-1" ]
 
     [lockscreen_widgets.grid]
     cell_size = 16
@@ -86,6 +104,8 @@ widget_order = [ "lockscreen-login-box@Virtual-virtual-xdp-kde-discord", "locksc
         show_keyboard_layout = true
         show_login_button = true
         show_media = true
+        show_media_controls = true
+        show_password_reveal = true
         show_session_buttons = true
         show_unlock_hint = true
         show_weather = true
@@ -113,23 +133,67 @@ widget_order = [ "lockscreen-login-box@Virtual-virtual-xdp-kde-discord", "locksc
         show_keyboard_layout = true
         show_login_button = true
         show_media = true
+        show_media_controls = true
+        show_password_reveal = true
+        show_session_buttons = true
+        show_unlock_hint = true
+        show_weather = true
+
+    [lockscreen_widgets.widget."lockscreen-login-box@WL-1"]
+    box_height = 196.0
+    box_width = 720.0
+    cx = 1271.999755859375
+    cy = 537.7169189453125
+    output = "WL-1"
+    placement_height = 920.0
+    placement_width = 2544.0
+    rotation = 0.0
+    type = "login_box"
+
+        [lockscreen_widgets.widget."lockscreen-login-box@WL-1".settings]
+        background_color = "surface_container"
+        background_opacity = 0.88
+        background_radius = 12.0
+        center_password_text = false
+        input_opacity = 1.0
+        input_radius = 6.0
+        layout = "regular"
+        show_caps_lock = true
+        show_keyboard_layout = true
+        show_login_button = true
+        show_media = true
+        show_media_controls = true
+        show_password_reveal = true
         show_session_buttons = true
         show_unlock_hint = true
         show_weather = true
 
 [notification]
-background_opacity = 0.84999998100101948
+background_opacity = 0.69999998435378075
+filter_order = [ "filter" ]
 position = "top_center"
 
+    [notification.filter.filter]
+    allow_permanent = true
+    bypass_dnd = false
+    enabled = true
+    match = "app.zen_browser.zen"
+    match_content = "You have unseen notifications."
+    play_sound = false
+    save_history = true
+    show_toast = false
+
 [osd]
-background_opacity = 0.84999998100101948
+background_opacity = 0.69999998435378075
 
 [plugins]
 enabled = [ "noctalia/screen_recorder", "tmelik/system-monitor", "noctalia/umbriel-companion" ]
 
 [shell]
-font_family = "Maple Mono Normal"
+corner_radius_scale = 0.0
+font_family = "JetBrainsMono Nerd Font"
 polkit_agent = true
+settings_window_translucent = true
 
     [shell.launcher]
     categories = false
@@ -145,7 +209,9 @@ polkit_agent = true
         "zen",
         "dev.zed.Zed",
         "com.discordapp.Discord",
-        "org.jeffvli.feishin"
+        "org.jeffvli.feishin",
+        "dev.vespera.Vespera",
+        "dev.noctalia.luciole"
     ]
 
     [shell.panel]
@@ -161,33 +227,52 @@ polkit_agent = true
 builtin = "Tokyo-Night"
 community_palette = "Catppuccin Frappe Blue"
 mode = "dark"
-source = "builtin"
+source = "wallpaper"
 wallpaper_scheme = "m3-content"
 
     [theme.templates]
-    builtin_ids = [ "alacritty", "btop", "gtk3", "gtk4", "kcolorscheme", "kitty", "qt", "umbriel" ]
-    community_ids = [ "feishin", "zen-browser", "fastfetch" ]
+    builtin_ids = [ "alacritty", "btop", "gtk3", "gtk4", "kcolorscheme", "kitty", "luciole", "qt", "umbriel" ]
+    community_ids = [
+        "opencode",
+        "feishin",
+        "spicetify",
+        "zen-browser",
+        "discord",
+        "obsidian",
+        "zed",
+        "fastfetch",
+        "fcitx5",
+        "herdr",
+        "herdr-app"
+    ]
+
+        [theme.templates.user.luciole]
+        input_path = "/usr/local/share/luciole/templates/colors.toml"
+        output_path = [ "$XDG_CONFIG_HOME/luciole/colors.toml" ]
 
 [wallpaper]
 directory = "~/Pictures/Wallpapers"
+transition_duration = 3000
 transition_on_startup = true
 
     [wallpaper.automation]
     enabled = true
-    interval_seconds = 3600
+    interval_seconds = 900
+    recursive = true
 
     [wallpaper.default]
-    path = "/home/jensend/Pictures/Wallpapers/maligne-lake-from-spirit-island-jasper-national-park-backiee-4K.jpg"
+    path = "/home/jensend/Pictures/Wallpapers/ultrawide/0293.jpg"
 
     [wallpaper.last]
-    path = "/home/jensend/Pictures/Wallpapers/maligne-lake-from-spirit-island-jasper-national-park-backiee-4K.jpg"
+    path = "/home/jensend/Pictures/Wallpapers/ultrawide/0293.jpg"
 
     [wallpaper.monitors.DP-2]
-    path = "/home/jensend/Pictures/Wallpapers/maligne-lake-from-spirit-island-jasper-national-park-backiee-4K.jpg"
+    path = "/home/jensend/Pictures/Wallpapers/ultrawide/0293.jpg"
 
 [widget.active_window]
+color = "primary"
 display = "text_only"
-max_length = 80
+max_length = 121
 show_empty_label = true
 title_scroll = "on_hover"
 
@@ -200,10 +285,12 @@ centered = false
 mirrored = false
 
 [widget.bar]
+color = "primary"
 show_layout_name = true
 type = "noctalia/umbriel-companion:bar"
 
 [widget.clock]
+color = "primary"
 format = "{:%H:%M}"
 
 [widget.divider-left]
@@ -225,7 +312,8 @@ max_length = 80
 show_label = false
 
 [widget.notifications]
-hide_when_no_unread = false
+color = "primary"
+hide_when_no_unread = true
 
 [widget.recorder]
 type = "noctalia/screen_recorder:recorder"
@@ -244,6 +332,7 @@ show_upload = false
 type = "tmelik/system-monitor:summary"
 
 [widget.summary_2]
+color = "primary"
 show_cpu_usage = false
 show_disk = false
 show_download = false
@@ -267,11 +356,14 @@ group_single_icon_per_app = true
 hide_empty_workspaces = true
 minimal = true
 show_all_outputs = true
+workspace_group_content = "dots"
 workspace_label_placement = "inside"
 
 [widget.tray]
+color = "primary"
 detached_panel = true
-drawer = true
+drawer = false
+icon_color = "primary"
 match_adjacent_spacing = true
 pinned = [ "Fcitx", "Discord", "embr", "equibop" ]
 
@@ -280,6 +372,12 @@ show_label = false
 
 [widget.workspaces]
 anchor = false
+capsule_fill = "primary"
 empty_color = "shadow"
-occupied_color = "surface_container"
-style = "regular"
+font_scale = 1.25
+hide_when_empty = true
+inactive_pill_size = 1.1000000000000001
+max_label_chars = 8
+occupied_color = "on_primary"
+style = "minimal"
+urgent_color = "error_container"

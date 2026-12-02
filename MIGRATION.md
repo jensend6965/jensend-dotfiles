@@ -60,6 +60,35 @@ As of 2026-12-03:
 - The `fcitx5-unikee` update branch for PR #3413 is already on the fork.
 - Nothing is waiting to be pushed.
 
+## Noctalia config
+
+Noctalia has two config layers. Files in `~/.config/noctalia/` are the base
+config. Changes made in the Noctalia settings window go to
+`~/.local/state/noctalia/settings.toml`. The dotfiles manifest copies only the
+config directory, so a plain `./dotfiles export` can carry an old base file
+while the current GUI settings stay behind.
+
+Export the merged config before saving the package:
+
+```sh
+noctalia config export --credentials omit > /tmp/noctalia-config.toml
+noctalia config validate /tmp/noctalia-config.toml
+cp ~/.config/noctalia/noctalia-config.toml \
+   ~/.config/noctalia/noctalia-config.toml.pre-export
+cp /tmp/noctalia-config.toml ~/.config/noctalia/noctalia-config.toml
+```
+
+If `~/.config/noctalia` is owned by root, fix it first:
+
+```sh
+sudo chown -R "$USER:$USER" ~/.config/noctalia
+```
+
+Then run `./dotfiles export` again. On the new machine, run
+`noctalia config validate` after the restore. A message that names
+`surface_container` or `error_container` is about a theme color role, not about
+Docker or another container runtime.
+
 ## Before wiping the old install
 
 1. Export the configs with `./dotfiles export` or **Create package**.
