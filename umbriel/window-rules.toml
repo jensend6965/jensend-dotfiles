@@ -10,6 +10,7 @@
 match.app_id = "^dev.noctalia.Noctalia$"
 default_floating = true
 default_floating_size_px = { width = 1280, height = 920 }
+blur = false
 
 [[window_rule]]
 match.app_id = "^dev.noctalia.UmbrielSharePicker$"
@@ -41,12 +42,14 @@ allow_shortcuts_inhibit = false
 #Blur all windows
 [[window_rule]]
 match.is_focused = false
+# Vespera: wrote window_rule[6].opacity; hand edits are welcome.
 opacity = 0.9
 blur = true
 
 [[window_rule]]
 match.is_focused = true
-opacity = 0.98
+# Vespera: wrote window_rule[7].opacity; hand edits are welcome.
+opacity = 0.95
 blur = true
 
 # Keep an application drawing while it is hidden on another workspace, for programs whose other work stalls without it.
@@ -101,8 +104,8 @@ blur = true
 
 # Open apps on specific workspaces
 [[window_rule]]
-match.app_id = ["^discord$", "^feishin$"]
-default_workspace = "chill"
+match.app_id = ["^discord$", "^feishin$", "spotify"]
+default_workspace = "social"
 
 [[window_rule]]
 match.app_id = "^steam$"
@@ -115,5 +118,16 @@ default_maximize = true
 opacity = 1.00
 
 [[window_rule]]
-match.app_id = "^zen$"
+# Vespera: wrote window_rule[11].match.app_id; hand edits are welcome.
+match.app_id = ['app\.zen_browser\.zen']
 default_workspace = "main"
+
+#Dim when launcher opens
+[[window_rule]]
+match.app_id = "^launcher$"
+dim_behind = 0.5
+
+[[window_rule]]
+match.is_scratchpad = true
+border_color_focused = "#efb5e2FF"
+border_color_unfocused = "#85557dFF"

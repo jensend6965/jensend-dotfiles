@@ -1,0 +1,18 @@
+# ==============================================================================
+# Outputs
+# Outputs are machine-specific. Run `umbriel outputs` to find names and modes.
+# https://docs.noctalia.dev/umbriel/outputs/
+#
+[output.DP-2]
+mode = "2560x1080@200"
+# Vespera: wrote output.DP-2.workspaces; hand edits are welcome.
+workspaces = ["main", "social", "game", "tech", "other"]
+# position = [0, 0]
+# scale = 1.25
+# vrr = "fullscreen"
+# hdr = "auto"
+# sdr_transfer = "gamma22" # Or "srgb" for piecewise SDR decoding in HDR.
+#
+# [[workspace]]
+# name = "game"
+# layout.mode = "stacking"

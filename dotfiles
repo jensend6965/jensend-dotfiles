@@ -1,0 +1,421 @@
+#!/usr/bin/env bash
+# One tool for the files in ./manifest and the presets in ./presets.
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+manifest=${DOTFILES_MANIFEST:-$repo/manifest}
+home=${DOTFILES_HOME:-$HOME}
+state=${XDG_STATE_HOME:-$home/.local/state}/dotfiles
+preset_tool=$repo/scripts/preset
+
+die() { echo "dotfiles: $*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+Usage: dotfiles [command] [args]
+
+No command opens the GUI when a display is available, else the menu.
+
+  save [--all]              copy live files from $HOME into this repo
+  install [--all] [--dry-run]
+                            copy repo files into $HOME; backs up existing
+  export [FILE] [--all]     write selected files to a .tar.gz package
+  import FILE [args]        extract a package and run install
+  add                       add app dirs from ~/.config to the file list
+  preset <args>             pass through to scripts/preset
+  gui                       open the GTK4 window
+  menu                      open the terminal menu
+
+Without --all the tool asks which configs to use. It selects all when stdin
+is not a terminal, so scripts can call it.
+
+Environment:
+  DOTFILES_HOME       target home (default: $HOME)
+  DOTFILES_MANIFEST   manifest path (default: <repo>/manifest)
+  XDG_STATE_HOME      backup root (default: $HOME/.local/state)
+
+The package contains the files in the manifest. Check for secrets (tokens,
+SSH keys, cookies) before you share or upload an archive.
+EOF
+}
+
+rows() {
+  [ -f "$manifest" ] || die "no manifest at $manifest"
+  while IFS=$' \t' read -r src dst rest; do
+    case $src in ''|'#'*) continue ;; esac
+    [ -n "${dst:-}" ] && [ -z "${rest:-}" ] || die "bad manifest line: $src"
+    printf '%s\t%s\n' "$src" "$dst"
+  done < "$manifest"
+}
+
+home_path() {
+  case $1 in
+    '~/'*) printf '%s/%s' "$home" "${1#\~/}" ;;
+    *) die "manifest path must start with ~/: $1" ;;
+  esac
+}
+
+copy() { # copy file or directory contents from $1 to $2
+  if [ -d "$1" ]; then
+    mkdir -p -- "$2"
+    cp -a -- "$1/." "$2/"
+  else
+    mkdir -p -- "$(dirname -- "$2")"
+    cp -a -- "$1" "$2"
+  fi
+}
+
+choose_rows() { # fill SELECTED with tab-separated "src dst" rows
+  local all=${1:-0}
+  local -a rows_arr=() srcs=() dsts=() on=()
+  local src dst input tok i n mark
+
+  while IFS=$'\t' read -r src dst; do
+    rows_arr+=("$src"$'\t'"$dst")
+    srcs+=("$src")
+    dsts+=("$dst")
+    on+=(1)
+  done < <(rows)
+  n=${#srcs[@]}
+  [ "$n" -gt 0 ] || die "manifest has no entries"
+
+  if [ "$all" = 1 ] || [ ! -t 0 ]; then
+    SELECTED=("${rows_arr[@]}")
+    return 0
+  fi
+
+  while true; do
+    printf '\033[H\033[2J'
+    echo "Select configs. Numbers toggle, Enter confirms, a=all, n=none, q=quit."
+    echo
+    for ((i = 0; i < n; i++)); do
+      mark=" "
+      if [ "${on[i]}" = 1 ]; then mark="x"; fi
+      printf '  [%s] %2d) %-26s %s\n' "$mark" "$((i + 1))" "${dsts[i]}" "${srcs[i]}"
+    done
+    echo
+    read -rp "> " input || return 1
+    case $input in
+      '') ;;
+      a|A) for ((i = 0; i < n; i++)); do on[i]=1; done; continue ;;
+      n|N) for ((i = 0; i < n; i++)); do on[i]=0; done; continue ;;
+      q|Q) return 1 ;;
+      *)
+        for tok in $input; do
+          if [[ $tok =~ ^[0-9]+$ ]] && ((tok >= 1 && tok <= n)); then
+            i=$((tok - 1))
+            on[i]=$((1 - on[i]))
+          fi
+        done
+        continue
+        ;;
+    esac
+
+    SELECTED=()
+    for ((i = 0; i < n; i++)); do
+      if [ "${on[i]}" = 1 ]; then
+        SELECTED+=("${srcs[i]}"$'\t'"${dsts[i]}")
+      fi
+    done
+    if [ ${#SELECTED[@]} -eq 0 ]; then
+      echo "Select at least one config."
+      continue
+    fi
+    return 0
+  done
+}
+
+cmd_save() {
+  local all=0 src dst from row
+  case ${1:-} in
+    --all) all=1 ;;
+    '') ;;
+    *) die "unknown save option: $1" ;;
+  esac
+  choose_rows "$all" || die "cancelled"
+
+  for row in "${SELECTED[@]}"; do
+    IFS=$'\t' read -r src dst <<<"$row"
+    from=$(home_path "$src")
+    if [ ! -e "$from" ]; then
+      echo "skip $src (missing)"
+      continue
+    fi
+    copy "$from" "$repo/$dst"
+    echo "saved $src -> $dst"
+  done
+}
+
+cmd_install() {
+  local all=0 dry=0 src dst from target stamp bdir backed="" row
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --all) all=1 ;;
+      --dry-run) dry=1 ;;
+      *) die "unknown install option: $1" ;;
+    esac
+    shift
+  done
+
+  choose_rows "$all" || die "cancelled"
+  stamp=$(date +%Y%m%d-%H%M%S)
+
+  for row in "${SELECTED[@]}"; do
+    IFS=$'\t' read -r src dst <<<"$row"
+    from="$repo/$dst"
+    target=$(home_path "$src")
+    [ -e "$from" ] || die "missing in repo: $dst"
+    if [ "$dry" = 1 ]; then
+      echo "would install $dst -> $src"
+      continue
+    fi
+    if [ -e "$target" ]; then
+      bdir="$state/backups/$stamp/$dst"
+      mkdir -p -- "$(dirname -- "$bdir")"
+      cp -a -- "$target" "$bdir"
+      backed=1
+    fi
+    copy "$from" "$target"
+    echo "installed $dst -> $src"
+  done
+
+  if [ -n "$backed" ]; then echo "backup: $state/backups/$stamp"; fi
+  return 0
+}
+
+cmd_export() {
+  local all=0 out="" dst src from row
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --all) all=1 ;;
+      -*) die "unknown export option: $1" ;;
+      *)
+        [ -z "$out" ] || die "export takes one output file"
+        out=$1
+        ;;
+    esac
+    shift
+  done
+  out=${out:-"$repo/dotfiles-$(date +%Y%m%d-%H%M%S).tar.gz"}
+
+  choose_rows "$all" || die "cancelled"
+
+  (
+    set -e
+    stage=$(mktemp -d)
+    trap 'rm -rf -- "$stage"' EXIT
+
+    # A universal package: tools, presets, manifest, and live configs.
+    mkdir -p "$stage/scripts"
+    cp -a -- "$repo/dotfiles" "$stage/dotfiles"
+    if [ -f "$repo/scripts/dotfiles-gui" ]; then
+      cp -a -- "$repo/scripts/dotfiles-gui" "$stage/scripts/dotfiles-gui"
+    fi
+    if [ -f "$repo/scripts/preset" ]; then
+      cp -a -- "$repo/scripts/preset" "$stage/scripts/preset"
+    fi
+    if [ -d "$repo/presets" ]; then
+      cp -a -- "$repo/presets" "$stage/presets"
+    fi
+
+    : >"$stage/manifest"
+    for row in "${SELECTED[@]}"; do
+      IFS=$'\t' read -r src dst <<<"$row"
+      from=$(home_path "$src")
+      if [ -e "$from" ]; then
+        printf '%s\t%s\n' "$src" "$dst" >>"$stage/manifest"
+        copy "$from" "$stage/$dst"
+      elif [ -e "$repo/$dst" ]; then
+        printf '%s\t%s\n' "$src" "$dst" >>"$stage/manifest"
+        copy "$repo/$dst" "$stage/$dst"
+      else
+        echo "skip $src (missing in home and repo)" >&2
+      fi
+    done
+
+    tar -czf "$out" -C "$stage" .
+  ) || { rm -f -- "$out"; die "export failed"; }
+  echo "wrote $out"
+}
+
+cmd_import() {
+  [ $# -ge 1 ] || die "usage: dotfiles import FILE [install args]"
+  local file=$1
+  shift
+  [ -f "$file" ] || die "no such package: $file"
+  tmp=$(mktemp -d)
+  trap 'rm -rf -- "$tmp"' EXIT
+  tar -xzf "$file" -C "$tmp"
+  [ -f "$tmp/dotfiles" ] || die "package has no dotfiles script"
+  [ -f "$tmp/manifest" ] || die "package has no manifest"
+
+  # Keep only rows that the archive actually carries, so the install picker
+  # cannot offer a config that is missing from the package.
+  local src dst rest
+  : >"$tmp/manifest.available"
+  while IFS=$' \t' read -r src dst rest; do
+    case $src in ''|'#'*) continue ;; esac
+    if [ -e "$tmp/$dst" ]; then
+      printf '%s\t%s\n' "$src" "$dst" >>"$tmp/manifest.available"
+    fi
+  done <"$tmp/manifest"
+  mv "$tmp/manifest.available" "$tmp/manifest"
+
+  if [ -d "$tmp/presets" ]; then
+    mkdir -p "$repo/presets"
+    cp -a -- "$tmp/presets/." "$repo/presets/"
+    echo "loaded presets from package"
+  fi
+
+  DOTFILES_MANIFEST="$tmp/manifest" bash "$tmp/dotfiles" install "$@"
+}
+
+cmd_add() {
+  local -a srcs=() names=() picked=()
+  local src dst dir name input tok i n seen
+  while IFS=$'\t' read -r src dst; do srcs+=("$src"); done < <(rows)
+
+  for dir in "$home"/.config/*/; do
+    [ -d "$dir" ] || continue
+    name=$(basename -- "$dir")
+    seen=0
+    for src in "${srcs[@]}"; do
+      if [ "$src" = "~/.config/$name" ]; then seen=1; break; fi
+    done
+    if [ "$seen" = 0 ] && [ ! -e "$repo/$name" ]; then
+      names+=("$name")
+    fi
+  done
+  n=${#names[@]}
+  if [ "$n" -eq 0 ]; then
+    echo "no new app configs in $home/.config"
+    return 0
+  fi
+
+  echo "Apps in $home/.config not in manifest:"
+  for ((i = 0; i < n; i++)); do
+    printf '  %2d) %s\n' "$((i + 1))" "${names[i]}"
+  done
+  read -rp "Add numbers (space separated, Enter=all, q=quit): " input || return 0
+  case $input in q|Q) return 0 ;; esac
+
+  if [ -z "$input" ]; then
+    picked=("${names[@]}")
+  else
+    for tok in $input; do
+      if [[ $tok =~ ^[0-9]+$ ]] && ((tok >= 1 && tok <= n)); then
+        picked+=("${names[tok - 1]}")
+      fi
+    done
+  fi
+  if [ ${#picked[@]} -eq 0 ]; then
+    echo "nothing selected"
+    return 0
+  fi
+
+  for name in "${picked[@]}"; do
+    printf '~/.config/%s %s\n' "$name" "$name" >>"$manifest"
+    echo "added ~/.config/$name -> $name"
+  done
+}
+
+pick_preset() { # fill PICK with a preset name from ./presets
+  local -a names=()
+  local dir i choice
+  for dir in "$repo"/presets/*/; do
+    [ -d "$dir" ] || continue
+    names+=("$(basename -- "$dir")")
+  done
+  [ ${#names[@]} -gt 0 ] || die "no presets in $repo/presets"
+
+  echo "Presets:"
+  for i in "${!names[@]}"; do
+    printf '  %d) %s\n' "$((i + 1))" "${names[i]}"
+  done
+  read -rp "> " choice || return 1
+  [[ $choice =~ ^[0-9]+$ ]] && ((choice >= 1 && choice <= ${#names[@]})) \
+    || die "invalid choice"
+  PICK=${names[choice - 1]}
+}
+
+cmd_preset() {
+  [ -x "$preset_tool" ] || die "preset tool not found: $preset_tool"
+  "$preset_tool" "$@"
+}
+
+gui_ok() {
+  [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || return 1
+  [ -f "$repo/scripts/dotfiles-gui" ] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 -c 'import gi; gi.require_version("Gtk", "4.0")' >/dev/null 2>&1
+}
+
+cmd_gui() {
+  [ -f "$repo/scripts/dotfiles-gui" ] || die "missing scripts/dotfiles-gui"
+  exec python3 "$repo/scripts/dotfiles-gui" "$@"
+}
+
+cmd_menu() {
+  local choice current name
+  while true; do
+    current=$("$preset_tool" current 2>/dev/null || true)
+    printf '\033[H\033[2J'
+    echo "dotfiles"
+    echo "preset: ${current:-unknown}"
+    echo
+    echo "  1) Save configs       ~ -> repo"
+    echo "  2) Install configs    repo -> ~"
+    echo "  3) Export package     selected configs to .tar.gz"
+    echo "  4) Import package     .tar.gz -> ~"
+    echo "  5) Switch preset"
+    echo "  6) List presets"
+    echo "  7) Diff preset        preset vs live config"
+    echo "  8) Undo preset switch"
+    echo "  9) Add apps           ~/.config entries"
+    echo "  0) Quit"
+    echo
+    read -rp "> " choice || return 0
+    case $choice in
+      1) cmd_save ;;
+      2) cmd_install ;;
+      3) cmd_export ;;
+      4)
+        read -e -rp "package path: " name
+        if [ -n "$name" ]; then cmd_import "$name"; fi
+        ;;
+      5)
+        pick_preset || continue
+        cmd_preset use "$PICK"
+        ;;
+      6) cmd_preset list ;;
+      7)
+        pick_preset || continue
+        cmd_preset diff "$PICK"
+        ;;
+      8) cmd_preset undo ;;
+      9) cmd_add ;;
+      0|q|Q) return 0 ;;
+      *) echo "unknown choice: $choice" ;;
+    esac
+    echo
+    read -rp "[Enter] back to menu" _ || return 0
+  done
+}
+
+case ${1:-} in
+  '') if gui_ok; then cmd_gui; else cmd_menu; fi ;;
+  menu) cmd_menu ;;
+  gui)
+    gui_ok || die "GUI needs a display and python3-gobject with GTK4"
+    shift
+    cmd_gui "$@"
+    ;;
+  save) shift; cmd_save "$@" ;;
+  install) shift; cmd_install "$@" ;;
+  export) shift; cmd_export "$@" ;;
+  import) shift; cmd_import "$@" ;;
+  add) shift; cmd_add ;;
+  preset) shift; cmd_preset "$@" ;;
+  -h|--help|help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

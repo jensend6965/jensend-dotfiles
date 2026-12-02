@@ -6,7 +6,8 @@
 
 [appearance]
 prefer_no_csd = true
-corner_radius = 12
+# Vespera: wrote appearance.corner_radius; hand edits are welcome.
+corner_radius = 0
 border_width = 3
 drag_opacity = 0.75
 opaque_fullscreen = true
@@ -15,10 +16,14 @@ opaque_fullscreen = true
 enabled = true
 optimized = false
 passes = 2
+# Vespera: wrote appearance.blur.radius; hand edits are welcome.
 radius = 8
-noise = 0.05
-brightness = 0.9
-contrast = 0.9
+# Vespera: wrote appearance.blur.noise; hand edits are welcome.
+noise = 0.0
+# Vespera: wrote appearance.blur.brightness; hand edits are welcome.
+brightness = 0.8
+# Vespera: wrote appearance.blur.contrast; hand edits are welcome.
+contrast = 0.8
 saturation = 1.1
 
 [appearance.shadow]

@@ -1,0 +1,77 @@
+[animation]
+enabled = true
+duration_ms = 250
+curve = "easeout"
+
+[animation.windows_in]
+enabled = true
+curve = "spring:1,900"
+style = "popin"
+scale = 0.5
+
+[animation.windows_out]
+enabled = true
+curve = "spring:1,1400"
+style = "popin"
+scale = 0.8
+
+[animation.windows_move]
+enabled = true
+curve = "spring:1,800"
+
+[animation.windows_resize]
+enabled = true
+curve = "spring:1,900"
+
+[animation.windows_opacity]
+enabled = true
+curve = "spring:1,900"
+
+[animation.workspaces]
+style = "slide"
+enabled = true
+curve = "spring:1,800"
+
+[animation.overview]
+enabled = true
+curve = "spring:1,800"
+workspace_curve = "spring:1,1000"
+
+[animation.scratchpad]
+enabled = true
+curve = "spring:1,800"
+dim = 0.8
+blur = false
+
+[animation.dialogs]
+enabled = true
+dim = 0.3
+
+[animation.border]
+enabled = true
+curve = "spring:1,900"
+
+[animation.dim_unfocused]
+# Vespera: wrote animation.dim_unfocused.enabled; hand edits are welcome.
+enabled = false
+# Vespera: wrote animation.dim_unfocused.dim; hand edits are welcome.
+dim = 0.15
+
+[animation.layers]
+enabled = false
+
+# KWin-style wobbly windows: a stiff spring sheet with strong neighbour
+# coupling, so the window bends as one piece while dragged and rings two or
+# three times before it settles in roughly a second.
+# More wobble: lower `damping` (9 -> 7). Deeper bend: raise `pointer_response`.
+# Snappier: raise `stiffness` and `coupling` together. `coupling = 0` disables
+# the sheet effect and makes the window feel like jelly instead.
+# https://docs.noctalia.dev/umbriel/animation/#drag-physics
+[animation.windows_drag]
+physics = true
+stiffness = 160.0
+damping = 11
+coupling = 450.0
+pointer_response = 1.4
+max_displacement_px = 120.0
+settle_after_pause_s = 0.25

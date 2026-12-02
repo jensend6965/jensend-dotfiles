@@ -1,0 +1,11 @@
+[routes]
+# Vespera: wrote routes.workspace; hand edits are welcome.
+workspace = "workspace-rules.toml"
+# Vespera: wrote routes.appearance; hand edits are welcome.
+appearance = "appearance.toml"
+# Vespera: wrote routes.animation; hand edits are welcome.
+animation = "animation.toml"
+# Vespera: wrote routes.keybinds; hand edits are welcome.
+keybinds = "keybinds.toml"
+# Vespera: wrote routes.layer_rule; hand edits are welcome.
+layer_rule = "layer-rules.toml"

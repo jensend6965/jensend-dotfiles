@@ -1,0 +1,704 @@
+#!/usr/bin/env python3
+"""Switch between pre-exported config presets.
+
+A preset is a directory under presets/ that mirrors ~/.config:
+
+    presets/rounded-maple/
+        noctalia/noctalia-config.toml
+        umbriel/config.toml
+        kitty/kitty.conf            # optional
+        fastfetch/config.jsonc      # optional
+        fastfetch/logo.txt          # optional
+
+Only the files present in the preset are copied, so a preset can contain any
+mix of Noctalia, Umbriel, kitty, and fastfetch. Existing files are backed up
+first and can be restored with `undo`.
+
+For Umbriel, the switcher reads the preset's `[include]` lists and tells you
+which included files are bundled, shared with the live config, optional, or
+external. Put a split file in the preset when it should change with the preset.
+
+Export a preset yourself, for example:
+
+    mkdir -p presets/rounded-maple/{noctalia,umbriel}
+    noctalia config export > presets/rounded-maple/noctalia/noctalia-config.toml
+    cp ~/.config/umbriel/config.toml presets/rounded-maple/umbriel/config.toml
+
+Then switch with:
+
+    scripts/preset use rounded-maple
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from datetime import datetime
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+DEFAULT_PRESETS = REPO / "presets"
+SKIP_ROOT_FILES = {"README.md", "README", "description", ".gitkeep"}
+
+# Convenience for flat exports: a root-level file with one of these names is
+# installed at the usual destination.
+FLAT_ALIASES = {
+    "noctalia.toml": Path("noctalia/noctalia-config.toml"),
+    "noctalia-config.toml": Path("noctalia/noctalia-config.toml"),
+    "umbriel.toml": Path("umbriel/config.toml"),
+    "kitty.conf": Path("kitty/kitty.conf"),
+    "fastfetch.jsonc": Path("fastfetch/config.jsonc"),
+    "fastfetch-logo.txt": Path("fastfetch/logo.txt"),
+    # Umbriel split files, so a flat export can bundle them easily.
+    "appearance.toml": Path("umbriel/appearance.toml"),
+    "animation.toml": Path("umbriel/animation.toml"),
+    "keybinds.toml": Path("umbriel/keybinds.toml"),
+    "layer-rules.toml": Path("umbriel/layer-rules.toml"),
+    "window-rules.toml": Path("umbriel/window-rules.toml"),
+    "workspace-rules.toml": Path("umbriel/workspace-rules.toml"),
+    "workspaces.toml": Path("umbriel/workspaces.toml"),
+}
+
+
+class PresetError(Exception):
+    pass
+
+
+def expand(value: str) -> Path:
+    return Path(os.path.expanduser(os.path.expandvars(value)))
+
+
+def default_home() -> Path:
+    """Use the invoking user's home when the script runs through sudo."""
+    sudo_user = os.environ.get("SUDO_USER")
+    if sudo_user and os.geteuid() == 0:
+        try:
+            import pwd
+
+            return Path(pwd.getpwnam(sudo_user).pw_dir)
+        except (ImportError, KeyError):
+            pass
+    return Path.home()
+
+
+def default_config_home() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME", default_home() / ".config"))
+
+
+def default_state_home() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME", default_home() / ".local" / "state"))
+
+
+def preset_files(preset: Path) -> dict[Path, Path]:
+    """Return {path relative to the config home: source file}."""
+    if not preset.is_dir():
+        raise PresetError(f"unknown preset {preset.name!r} ({preset} does not exist)")
+
+    files: dict[Path, Path] = {}
+    for source in sorted(preset.rglob("*")):
+        if not source.is_file():
+            continue
+        rel = source.relative_to(preset)
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        if len(rel.parts) == 1:
+            if rel.name in SKIP_ROOT_FILES:
+                continue
+            rel = FLAT_ALIASES.get(rel.name, rel)
+        if rel in files:
+            raise PresetError(f"preset {preset.name!r} maps two files to {rel}")
+        files[rel] = source
+
+    if not files:
+        raise PresetError(f"preset {preset.name!r} contains no config files")
+    return files
+
+
+def read_text(path: Path) -> str | None:
+    try:
+        return path.read_text()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def umbriel_includes(
+    files: dict[Path, Path],
+) -> tuple[list[Path], list[Path], list[str]]:
+    """Return (required, optional, external) include paths.
+
+    Paths are relative to the destination config home.  An include is external
+    when it is absolute or resolves outside the preset root.
+    """
+    required: set[Path] = set()
+    optional: set[Path] = set()
+    external: list[str] = []
+    visited: set[Path] = set()
+
+    def walk(rel: Path, source: Path) -> None:
+        if rel in visited:
+            return
+        visited.add(rel)
+        try:
+            data = tomllib.loads(source.read_text())
+        except (OSError, tomllib.TOMLDecodeError) as error:
+            raise PresetError(f"cannot read Umbriel includes from {source}: {error}") from error
+
+        include = data.get("include", {})
+        if not isinstance(include, dict):
+            return
+
+        for kind, bucket in (("files", required), ("optional", optional)):
+            entries = include.get(kind, [])
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, str):
+                    continue
+                expanded = os.path.expanduser(os.path.expandvars(entry))
+                if os.path.isabs(expanded):
+                    external.append(entry)
+                    continue
+
+                child = Path(os.path.normpath(rel.parent / expanded))
+                if child.parts and child.parts[0] == "..":
+                    external.append(entry)
+                    continue
+
+                bucket.add(child)
+                child_source = files.get(child)
+                if child_source is not None:
+                    walk(child, child_source)
+
+    entry = Path("umbriel/config.toml")
+    source = files.get(entry)
+    if source is not None:
+        walk(entry, source)
+
+    return sorted(required), sorted(optional), external
+
+
+def report_includes(files: dict[Path, Path], strict: bool) -> None:
+    required, optional, external = umbriel_includes(files)
+    if not (required or optional or external):
+        return
+
+    def show(path: Path) -> str:
+        return str(path.relative_to("umbriel")) if path.parts[:1] == ("umbriel",) else str(path)
+
+    bundled = [path for path in (*required, *optional) if path in files]
+    shared_required = [path for path in required if path not in files]
+    shared_optional = [path for path in optional if path not in files]
+
+    print("Umbriel includes:")
+    for path in bundled:
+        print(f"  bundled  {show(path)}")
+    for path in shared_required:
+        print(f"  shared   {show(path)} (live file kept)")
+    for path in shared_optional:
+        print(f"  optional {show(path)} (live file kept)")
+    for path in external:
+        print(f"  external {path} (not managed by the preset)")
+
+    if shared_required:
+        message = (
+            "required Umbriel includes are not in the preset: "
+            + ", ".join(show(path) for path in shared_required)
+        )
+        if strict:
+            sys.stdout.flush()
+            raise PresetError(message + "; add them to the preset or drop --strict")
+        print(f"warning: {message}; the live files will be kept")
+        print("         add them to the preset if they should switch with it")
+
+
+def active_preset(state_home: Path) -> str | None:
+    path = state_home / "dotfiles-presets" / "current"
+    try:
+        name = path.read_text().strip()
+    except OSError:
+        return None
+    return name or None
+
+
+def write_state(state_home: Path, name: str | None) -> None:
+    directory = state_home / "dotfiles-presets"
+    path = directory / "current"
+    try:
+        if name is None:
+            path.unlink(missing_ok=True)
+            return
+        directory.mkdir(parents=True, exist_ok=True)
+        path.write_text(name + "\n")
+    except OSError as error:
+        print(f"note: could not record the active preset: {error}")
+
+
+def preset_root(args: argparse.Namespace) -> Path:
+    return expand(args.presets)
+
+
+def preset_dir(args: argparse.Namespace, name: str) -> Path:
+    root = preset_root(args)
+    candidate = root / name
+    if candidate.parent != root:
+        raise PresetError(f"invalid preset name: {name!r}")
+    return candidate
+
+
+def destination(config_home: Path, rel: Path) -> Path:
+    return config_home / rel
+
+
+def write_target(path: Path) -> Path:
+    """Follow a symlinked destination so switching does not replace the link."""
+    return path.resolve() if path.is_symlink() else path
+
+
+# ---------------------------------------------------------------------------
+# Validation
+
+
+def run_quiet(command: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(command, capture_output=True, text=True)
+
+
+def ensure_writable(files: dict[Path, Path], config_home: Path) -> None:
+    blocked: set[Path] = set()
+    for rel in files:
+        target = write_target(destination(config_home, rel))
+        probe = target.parent
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        if not os.access(probe, os.W_OK | os.X_OK):
+            blocked.add(probe)
+
+    if blocked:
+        directories = ", ".join(str(path) for path in sorted(blocked))
+        raise PresetError(
+            f"cannot write to {directories}; run the switch with sudo or fix ownership"
+        )
+
+
+def validate_switch(
+    files: dict[Path, Path],
+    config_home: Path,
+) -> None:
+    """Validate the effective result in a temporary copy before touching live."""
+    top_dirs = sorted({rel.parts[0] for rel in files})
+    with tempfile.TemporaryDirectory(prefix="preset-validate-") as temporary:
+        stage = Path(temporary)
+
+        try:
+            for top in top_dirs:
+                source = config_home / top
+                if source.is_dir():
+                    shutil.copytree(source, stage / top, symlinks=True, dirs_exist_ok=True)
+        except OSError as error:
+            print(f"note: could not stage live config for validation: {error}")
+            return
+
+        for rel, source in files.items():
+            target = stage / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_symlink() or target.exists():
+                target.unlink()
+            shutil.copy2(source, target)
+
+        if "umbriel" in top_dirs and (stage / "umbriel" / "config.toml").is_file():
+            if shutil.which("umbriel"):
+                result = run_quiet(
+                    ["umbriel", "config", "validate", "-c", str(stage / "umbriel" / "config.toml")]
+                )
+                if result.returncode != 0:
+                    message = (result.stdout + result.stderr).strip()
+                    raise PresetError(f"Umbriel rejected the preset:\n{message}")
+            else:
+                print("note: umbriel not found; skipping validation")
+
+        if "noctalia" in top_dirs:
+            if shutil.which("noctalia"):
+                result = run_quiet(["noctalia", "config", "validate", str(stage / "noctalia")])
+                if result.returncode != 0:
+                    message = (result.stdout + result.stderr).strip()
+                    raise PresetError(f"Noctalia rejected the preset:\n{message}")
+            else:
+                print("note: noctalia not found; skipping validation")
+
+
+# ---------------------------------------------------------------------------
+# Switching
+
+
+def make_backup_dir(state_home: Path, name: str) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    directory = state_home / "dotfiles-presets" / "backups" / f"{stamp}-{name}"
+    directory.mkdir(parents=True, exist_ok=False)
+    return directory
+
+
+def apply_files(
+    files: dict[Path, Path],
+    config_home: Path,
+    backup: Path,
+    name: str,
+    previous: str | None,
+    keep_state: bool,
+    state_home: Path,
+) -> None:
+    manifest_files = []
+    noctalia_touched = any(rel.parts[0] == "noctalia" for rel in files)
+
+    for rel, source in files.items():
+        dest = destination(config_home, rel)
+        target = write_target(dest)
+        existed = target.exists()
+        entry = {
+            "rel": str(rel),
+            "target": str(target),
+            "existed": existed,
+            "symlink": dest.is_symlink(),
+        }
+        manifest_files.append(entry)
+        if existed:
+            saved = backup / "files" / rel
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(target, saved)
+
+    settings_path = state_home / "noctalia" / "settings.toml"
+    stashed = None
+    if noctalia_touched and not keep_state and settings_path.is_file():
+        stashed = settings_path.with_name(f"settings.toml.preset-{name}")
+
+    manifest = {
+        "preset": name,
+        "previous": previous,
+        "time": datetime.now().isoformat(timespec="seconds"),
+        "config_home": str(config_home),
+        "files": manifest_files,
+        "settings_stash": str(stashed) if stashed else None,
+    }
+
+    try:
+        (backup / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+        if stashed:
+            os.replace(settings_path, stashed)
+            print(f"stashed Noctalia GUI overrides: {stashed}")
+
+        for rel, source in files.items():
+            target = write_target(destination(config_home, rel))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary = target.with_name(target.name + ".preset-tmp")
+            shutil.copy2(source, temporary)
+            os.replace(temporary, target)
+            print(f"installed {rel}")
+    except OSError as error:
+        print(f"error: {error}; restoring previous files", file=sys.stderr)
+        if (backup / "manifest.json").is_file():
+            restore_backup(backup, state_home)
+        raise PresetError("switch failed and was rolled back") from error
+
+
+def restore_backup(backup: Path, state_home: Path) -> None:
+    manifest = json.loads((backup / "manifest.json").read_text())
+
+    for entry in manifest.get("files", []):
+        target = Path(entry["target"])
+        if entry["existed"]:
+            saved = backup / "files" / entry["rel"]
+            if saved.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                temporary = target.with_name(target.name + ".preset-tmp")
+                shutil.copy2(saved, temporary)
+                os.replace(temporary, target)
+        else:
+            target.unlink(missing_ok=True)
+
+    stash = manifest.get("settings_stash")
+    if stash:
+        original = state_home / "noctalia" / "settings.toml"
+        stashed = Path(stash)
+        if stashed.is_file():
+            os.replace(stashed, original)
+
+    write_state(state_home, manifest.get("previous"))
+
+
+# ---------------------------------------------------------------------------
+# Reloading
+
+
+def reload(config_home: Path, files: dict[Path, Path]) -> None:
+    top_dirs = {rel.parts[0] for rel in files}
+
+    if "noctalia" in top_dirs and shutil.which("noctalia"):
+        result = run_quiet(["noctalia", "msg", "config-reload"])
+        if result.returncode != 0:
+            print("note: Noctalia is not running; it will load the config on next start")
+
+    if "kitty" in top_dirs and shutil.which("pkill"):
+        result = run_quiet(["pkill", "-USR1", "-x", "kitty"])
+        if result.returncode == 0:
+            print("reloaded kitty")
+
+    if "umbriel" in top_dirs:
+        print("note: Umbriel reloads the config when the file is saved")
+
+
+# ---------------------------------------------------------------------------
+# Commands
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    root = preset_root(args)
+    if not root.is_dir():
+        print(f"no presets directory at {root}")
+        return 0
+
+    current = active_preset(expand(args.state_home))
+    names = sorted(
+        path.name
+        for path in root.iterdir()
+        if path.is_dir() and not path.name.startswith(".")
+    )
+    if not names:
+        print(f"no presets in {root}")
+        return 0
+
+    width = max(len(name) for name in names)
+    for name in names:
+        try:
+            count = len(preset_files(root / name))
+        except PresetError:
+            count = 0
+        marker = "*" if name == current else " "
+        description = ""
+        for candidate in (root / name / "description", root / name / "README.md"):
+            if candidate.is_file():
+                text = read_text(candidate) or ""
+                lines = [line.strip() for line in text.splitlines() if line.strip()]
+                if lines:
+                    description = f"  {lines[0].lstrip('# ').strip()}"
+                break
+        print(f"{marker} {name:<{width}}  {count:>2} file(s){description}")
+    return 0
+
+
+def cmd_current(args: argparse.Namespace) -> int:
+    name = active_preset(expand(args.state_home))
+    print(name if name else "unknown")
+    return 0
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    files = preset_files(preset_dir(args, args.name))
+    config_home = expand(args.config_home)
+    state_home = expand(args.state_home)
+    changes = 0
+
+    report_includes(files, strict=False)
+
+    for rel, source in files.items():
+        dest = destination(config_home, rel)
+        if not dest.exists():
+            print(f"new      {rel}")
+            changes += 1
+            continue
+
+        old = read_text(dest)
+        new = read_text(source)
+        if old is not None and new is not None:
+            if old == new:
+                print(f"same     {rel}")
+                continue
+            changes += 1
+            print(f"changed  {rel}")
+            diff = difflib.unified_diff(
+                old.splitlines(),
+                new.splitlines(),
+                fromfile=str(dest),
+                tofile=str(source),
+                lineterm="",
+            )
+            for line in diff:
+                print(line)
+        else:
+            changes += 1
+            print(f"changed  {rel} (binary or unreadable)")
+
+    if any(rel.parts[0] == "noctalia" for rel in files):
+        settings = state_home / "noctalia" / "settings.toml"
+        if settings.is_file():
+            print(f"note: {settings} will be stashed so the preset wins")
+
+    if not changes:
+        print("already matches")
+    return 0
+
+
+def cmd_use(args: argparse.Namespace) -> int:
+    source_dir = preset_dir(args, args.name)
+    files = preset_files(source_dir)
+    config_home = expand(args.config_home)
+    state_home = expand(args.state_home)
+    previous = active_preset(state_home)
+
+    print(f"preset: {args.name}")
+    for rel in files:
+        print(f"  {rel}")
+    sys.stdout.flush()
+
+    report_includes(files, args.strict)
+
+    if args.dry_run:
+        print("\nwould install the files above (no changes made)")
+        return 0
+
+    ensure_writable(files, config_home)
+    validate_switch(files, config_home)
+
+    backup: Path | None = None
+    try:
+        backup = make_backup_dir(state_home, args.name)
+        apply_files(
+            files,
+            config_home,
+            backup,
+            args.name,
+            previous,
+            args.keep_state,
+            state_home,
+        )
+    except (PresetError, OSError) as error:
+        if backup is not None:
+            if (backup / "manifest.json").is_file():
+                print(f"backup kept at: {backup}", file=sys.stderr)
+            else:
+                shutil.rmtree(backup, ignore_errors=True)
+        if isinstance(error, PresetError):
+            raise
+        raise PresetError(str(error)) from error
+
+    write_state(state_home, args.name)
+    print(f"active: {args.name}")
+
+    if not args.no_reload:
+        reload(config_home, files)
+
+    print(f"backup: {backup}")
+    return 0
+
+
+def cmd_undo(args: argparse.Namespace) -> int:
+    state_home = expand(args.state_home)
+    root = state_home / "dotfiles-presets" / "backups"
+    backups = sorted(
+        (
+            path
+            for path in root.iterdir()
+            if path.is_dir()
+            and not path.name.endswith(".undone")
+            and (path / "manifest.json").is_file()
+        ),
+        key=lambda path: path.name,
+        reverse=True,
+    ) if root.is_dir() else []
+
+    if not backups:
+        raise PresetError("no preset backup to undo")
+
+    backup = backups[0]
+    manifest = json.loads((backup / "manifest.json").read_text())
+    restore_backup(backup, state_home)
+    print(f"restored the state before preset {manifest['preset']!r}")
+
+    files = {Path(entry["rel"]): Path(entry["target"]) for entry in manifest.get("files", [])}
+    if not args.no_reload:
+        reload(expand(args.config_home), files)
+
+    done = backup.with_name(backup.name + ".undone")
+    backup.rename(done)
+    print(f"backup kept at: {done}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="preset",
+        description="Switch between pre-exported Noctalia, Umbriel, kitty, and fastfetch presets.",
+    )
+    parser.add_argument(
+        "--presets",
+        default=str(DEFAULT_PRESETS),
+        help="preset directory (default: <repo>/presets)",
+    )
+    parser.add_argument(
+        "--config-home",
+        default=str(default_config_home()),
+        help="destination config root (default: $XDG_CONFIG_HOME or ~/.config)",
+    )
+    parser.add_argument(
+        "--state-home",
+        default=str(default_state_home()),
+        help="backup and state root (default: $XDG_STATE_HOME or ~/.local/state)",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="show what would change")
+    parser.add_argument("--no-reload", action="store_true", help="do not tell apps to reload")
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="fail when a required Umbriel include is not part of the preset",
+    )
+    parser.add_argument(
+        "--keep-state",
+        action="store_true",
+        help="keep Noctalia GUI overrides in state settings.toml",
+    )
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("list", help="list presets").set_defaults(func=cmd_list)
+    sub.add_parser("current", help="show the active preset").set_defaults(func=cmd_current)
+
+    diff = sub.add_parser("diff", help="show how a preset differs from the live config")
+    diff.add_argument("name")
+    diff.set_defaults(func=cmd_diff)
+
+    use = sub.add_parser("use", help="switch to a preset")
+    use.add_argument("name")
+    use.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS)
+    use.add_argument("--no-reload", action="store_true", default=argparse.SUPPRESS)
+    use.add_argument("--keep-state", action="store_true", default=argparse.SUPPRESS)
+    use.add_argument("--strict", action="store_true", default=argparse.SUPPRESS)
+    use.set_defaults(func=cmd_use)
+
+    undo = sub.add_parser("undo", help="restore the state before the last switch")
+    undo.add_argument("--no-reload", action="store_true", default=argparse.SUPPRESS)
+    undo.set_defaults(func=cmd_undo)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except PresetError as error:
+        print(f"preset: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

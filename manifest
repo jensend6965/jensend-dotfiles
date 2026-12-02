@@ -1,0 +1,9 @@
+# home path                     repo path
+# Rows are files or directories. Edit this list to choose what is saved.
+~/.config/kitty                 kitty
+~/.config/noctalia              noctalia
+~/.config/umbriel               umbriel
+~/.config/fastfetch/config.jsonc  fastfetch/config.jsonc
+# ~/.config/fastfetch/logo.txt    fastfetch/logo.txt
+
+~/.config/moss moss

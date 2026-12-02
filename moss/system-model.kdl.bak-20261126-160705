@@ -1,0 +1,303 @@
+// ============================================================================
+// aerynOS system model
+// ============================================================================
+//
+// This file is the source of truth for moss. /etc/moss/system-model.kdl is a
+// symlink to it. `moss sync` makes the installed system match this file:
+// anything not listed here is removed, unless it is a dependency of something
+// that is listed.
+//
+// Workflow
+//   1. Edit the package list by hand.
+//   2. `moss sync --dry-run` to review what would be added/removed.
+//   3. `moss sync`, then `moss state list` to confirm the new state.
+//
+// Rules / gotchas
+//   - Keep exactly ONE `packages { ... }` block. moss reads the first block
+//     and silently ignores any later one.
+//   - `moss pkg add/remove` may rewrite this file, dropping these comments
+//     and the section order. Prefer hand edits; keep a backup.
+//   - Section comments below are documentation only; they do not affect
+//     parsing, and package order does not matter.
+//   - `binary(...)` and `sysbinary(...)` entries request a provider (a command
+//     or system binary), not a package with that literal name.
+//
+// Context (2026-11-17)
+//   Tried a GNOME-free setup: removed pkgset-aeryn-gnome-{minimal,recommended}
+//   and switched the greeter to `ly`. The resulting boot failed with an
+//   "illegal instruction" crash, so the previous moss state was re-activated
+//   and synced. This model therefore still uses GDM and does not list the
+//   GNOME pkgsets.
+//   `ly` was dropped as part of the cleanup; GDM is the only greeter
+//   (display-manager.service -> gdm.service). Do not add `ly` back unless
+//   you are prepared to re-test the boot path that crashed.
+// ============================================================================
+
+repositories {
+    // aerynOS unstable is the only enabled stream. priority 0 = highest.
+    unstable {
+        description "aerynOS unstable package stream"
+        base-uri "https://cdn.aerynos.dev/"
+        version "stream/unstable"
+        priority 0
+    }
+}
+
+packages {
+    // =========================================================================
+    // Core package sets, init & base userspace
+    // =========================================================================
+    pkgset-aeryn-base
+    pkgset-aeryn-base-desktop
+    pkgset-aeryn-utilities
+    pkgset-aeryn-virtual
+    systemd
+    systemd-boot
+    systemd-coredump
+    systemd-preset-aeryn
+    systemd-resolved
+    systemd-udev
+    dbus
+    dbus-broker
+    kmod
+    shadow
+    util-linux
+    uutils-coreutils
+    hwdata
+    tzdata
+    ca-certificates
+    zram-generator-defaults
+    lvm2
+    dmidecode
+    pciutils
+    usbutils
+    // CPU scheduler tooling (sched_ext + System76 scheduler)
+    scx-tools
+    system76-scheduler
+
+    // =========================================================================
+    // Kernel, microcode & firmware
+    // =========================================================================
+    // Keep the full linux-firmware split: trimming individual firmware files
+    // is possible but saves little and breaks on hardware changes.
+    intel-microcode
+    linux-stable
+    linux-firmware
+    linux-firmware-amd-graphics
+    linux-firmware-amd64-microcode
+    linux-firmware-atheros
+    linux-firmware-brcm80211
+    linux-firmware-cirrus
+    linux-firmware-intel-graphics
+    linux-firmware-intel-misc
+    linux-firmware-intel-sound
+    linux-firmware-iwlwifi
+    linux-firmware-libertas
+    linux-firmware-mediatek
+    linux-firmware-misc
+    linux-firmware-nvidia-graphics
+    linux-firmware-realtek
+    linux-firmware-ti-connectivity
+    sof-firmware
+
+    // =========================================================================
+    // Required system binaries (providers, not package names)
+    // =========================================================================
+    "sysbinary(fsck.btrfs)"
+    "sysbinary(fsck.exfat)"
+    "sysbinary(fsck.ext4)"
+    "sysbinary(fsck.f2fs)"
+    "sysbinary(fsck.xfs)"
+    "sysbinary(ip)"
+    "sysbinary(plymouthd)"
+
+    // =========================================================================
+    // Shell & command-line tools
+    // =========================================================================
+    bash-completion
+    build-essential
+    btop
+    curl
+    curl-devel
+    fastfetch
+    kitty
+    // `binary(...)`: ensure a command exists, resolved by whichever package
+    // provides it. Safer than pinning an implementation package by name.
+    "binary(bash)"
+    "binary(dash)"
+    "binary(file)"
+    "binary(find)"
+    "binary(gawk)"
+    "binary(grep)"
+    "binary(gzip)"
+    "binary(less)"
+    "binary(moss)"
+    "binary(nano)"
+    "binary(ping)"
+    "binary(ps)"
+    "binary(screen)"
+    "binary(sed)"
+    "binary(setfont)"
+    "binary(ssh)"
+    "binary(sudo)"
+    "binary(tar)"
+    "binary(unzip)"
+    "binary(wget)"
+    "binary(which)"
+
+    // =========================================================================
+    // COSMIC desktop
+    // =========================================================================
+    // COSMIC desktop packages and package sets.
+    // Disabled GNOME desktop package-set block; GNOME-related components
+    // elsewhere in this file are intentionally retained.
+    // pkgset-aeryn-gnome-minimal
+    // pkgset-aeryn-gnome-recommended
+    cosmic-applets
+    cosmic-app-library
+    cosmic-bg
+    cosmic-comp
+    cosmic-desktop
+    cosmic-edit
+    cosmic-files
+    cosmic-greeter
+    cosmic-icons
+    cosmic-idle
+    cosmic-initial-setup
+    cosmic-launcher
+    cosmic-monitor
+    cosmic-notifications
+    cosmic-osd
+    cosmic-osk
+    cosmic-panel
+    cosmic-player
+    cosmic-randr
+    cosmic-screenshot
+    cosmic-session
+    cosmic-settings
+    cosmic-settings-daemon
+    cosmic-sound-theme
+    cosmic-store
+    cosmic-term
+    cosmic-viewer
+    cosmic-wallpapers
+    cosmic-workspaces
+    pkgset-aeryn-cosmic-minimal
+    pkgset-aeryn-cosmic-recommended
+    xdg-desktop-portal-cosmic
+    os-artwork
+    sound-theme-freedesktop
+    // Secrets for the session even without the GNOME desktop.
+    gnome-keyring
+    // Image/animation loaders required by the Umbriel share picker; these look
+    // GNOME-ish but are session runtime dependencies, not desktop leftovers.
+    glycin-libs
+    gstreamer-plugins-bad-libs
+    // Portal frontend + GTK fallback. The Umbriel portal lives in /usr/local,
+    // so the packaged xdg-desktop-portal-umbriel is not listed here.
+    xdg-desktop-portal
+    xdg-desktop-portal-gtk
+
+    // =========================================================================
+    // Fonts
+    // =========================================================================
+    font-firacode
+    font-hack
+    font-noto
+    font-noto-cjk
+    font-noto-emoji
+    font-opensans
+    liberation-fonts-ttf
+
+    // =========================================================================
+    // Input method (fcitx5)
+    // =========================================================================
+    fcitx5
+    fcitx5-configtool
+    fcitx5-unikey
+
+    // =========================================================================
+    // Desktop utilities
+    // =========================================================================
+    flatpak
+    gpu-screen-recorder
+    playerctl
+    // Standalone GNOME utilities; neither pulls in the GNOME shell/session.
+    dconf-editor
+    gnome-disk-utility
+    nwg-look
+    qt6ct
+
+    // =========================================================================
+    // Applications
+    // =========================================================================
+    discord
+    faugus-launcher
+    steam
+    vlc
+    zed
+
+    // =========================================================================
+    // Virtualization & VM guest integration
+    // =========================================================================
+    qemu-desktop
+    qemu-img
+    // Guest-side helpers for QEMU/KVM and Hyper-V hosts.
+    qemu-guest-agent
+    spice-vdagent
+    hyperv-daemons
+    // Firmware / TPM emulation for local VMs.
+    edk2-ovmf
+    swtpm
+
+    // =========================================================================
+    // Umbriel / Noctalia session and source build toolchain
+    // =========================================================================
+    noctalia
+    xwayland-satellite
+    meson
+    ninja
+
+    // =========================================================================
+    // Umbriel build dependencies
+    // =========================================================================
+    wlroots-devel
+    wayland-devel
+    wayland-protocols-devel
+    libxkbcommon-devel
+    libinput-devel
+    libei-devel
+    systemd-devel
+    pixman-devel
+    libdrm-devel
+    libdisplay-info-devel
+    cairo-devel
+    pango-devel
+    tomlplusplus-devel
+    nlohmann-json
+
+    // =========================================================================
+    // Luciole build dependencies
+    // =========================================================================
+    stb
+    libarchive-devel
+    xz-devel
+    acl-devel
+    librsvg-devel
+    libxcb-devel
+    xcb-util-devel
+    xcb-util-wm-devel
+    lcms2-devel
+    jemalloc-devel
+    mesa-devel
+    libgbm-devel
+    libglvnd-devel
+
+    // =========================================================================
+    // xdg-desktop-portal-umbriel build dependencies
+    // Remove this trio if you skip screen sharing.
+    // =========================================================================
+    sdbus-cpp-devel
+    pipewire-devel
+    gtk-4-devel
+}

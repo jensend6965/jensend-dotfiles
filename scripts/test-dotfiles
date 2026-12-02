@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# Round-trip check for the dotfiles tool. Run: scripts/test-dotfiles
+set -euo pipefail
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+mkdir -p "$tmp/pkg" "$tmp/home/.config/kitty" "$tmp/home/.config/foo"
+cp "$repo/dotfiles" "$tmp/pkg/"
+mkdir -p "$tmp/pkg/scripts"
+cp "$repo/scripts/dotfiles-gui" "$tmp/pkg/scripts/"
+cp "$repo/scripts/preset" "$tmp/pkg/scripts/"
+mkdir -p "$tmp/pkg/presets/demo/foo"
+echo 'preset value' > "$tmp/pkg/presets/demo/foo/foo.conf"
+printf '~/.config/kitty kitty\n~/.config/foo foo\n' > "$tmp/pkg/manifest"
+echo 'font_size 12' > "$tmp/home/.config/kitty/kitty.conf"
+echo 'bar = 1' > "$tmp/home/.config/foo/foo.conf"
+
+printf '1\n' | DOTFILES_HOME="$tmp/home" DOTFILES_MANIFEST="$tmp/pkg/manifest" \
+  "$tmp/pkg/dotfiles" add >/dev/null
+grep -q 'foo' "$tmp/pkg/manifest"
+
+DOTFILES_HOME="$tmp/home" "$tmp/pkg/dotfiles" save --all >/dev/null
+cmp "$tmp/home/.config/kitty/kitty.conf" "$tmp/pkg/kitty/kitty.conf"
+cmp "$tmp/home/.config/foo/foo.conf" "$tmp/pkg/foo/foo.conf"
+
+DOTFILES_HOME="$tmp/home" "$tmp/pkg/dotfiles" export "$tmp/out.tar.gz" --all >/dev/null
+rm -rf "$tmp/home"
+mkdir -p "$tmp/home"
+rm -rf "$tmp/pkg/presets/demo"
+DOTFILES_HOME="$tmp/home" "$tmp/pkg/dotfiles" import "$tmp/out.tar.gz" --all >/dev/null
+[ -f "$tmp/pkg/presets/demo/foo/foo.conf" ]
+cmp "$tmp/home/.config/kitty/kitty.conf" "$tmp/pkg/kitty/kitty.conf"
+cmp "$tmp/home/.config/foo/foo.conf" "$tmp/pkg/foo/foo.conf"
+
+# The package is self-contained: extract and install without the git repo.
+tar -tzf "$tmp/out.tar.gz" | grep -qx './manifest'
+tar -tzf "$tmp/out.tar.gz" | grep -qx './scripts/dotfiles-gui'
+tar -tzf "$tmp/out.tar.gz" | grep -qx './scripts/preset'
+tar -tzf "$tmp/out.tar.gz" | grep -qx './presets/demo/foo/foo.conf'
+mkdir -p "$tmp/standalone" "$tmp/home2"
+tar -xzf "$tmp/out.tar.gz" -C "$tmp/standalone"
+DOTFILES_HOME="$tmp/home2" bash "$tmp/standalone/dotfiles" install --all >/dev/null
+cmp "$tmp/home2/.config/kitty/kitty.conf" "$tmp/pkg/kitty/kitty.conf"
+cmp "$tmp/home2/.config/foo/foo.conf" "$tmp/pkg/foo/foo.conf"
+
+# A package cannot install rows it does not carry.
+mkdir -p "$tmp/partial"
+tar -xzf "$tmp/out.tar.gz" -C "$tmp/partial"
+rm -rf "$tmp/partial/foo"
+grep -v ' foo$' "$tmp/partial/manifest" >"$tmp/partial/manifest.new"
+mv "$tmp/partial/manifest.new" "$tmp/partial/manifest"
+tar -czf "$tmp/partial.tar.gz" -C "$tmp/partial" .
+rm -rf "$tmp/home"
+mkdir -p "$tmp/home"
+DOTFILES_HOME="$tmp/home" "$tmp/pkg/dotfiles" import "$tmp/partial.tar.gz" --all >/dev/null
+[ ! -e "$tmp/home/.config/foo" ]
+cmp "$tmp/home/.config/kitty/kitty.conf" "$tmp/pkg/kitty/kitty.conf"
+
+# Interactive import: unselect row 2, only row 1 is restored.
+rm -rf "$tmp/home"
+mkdir -p "$tmp/home"
+printf '2\n\n' | DOTFILES_HOME="$tmp/home" \
+  script -qec "$tmp/pkg/dotfiles import $tmp/out.tar.gz" /dev/null >/dev/null
+[ -f "$tmp/home/.config/kitty/kitty.conf" ]
+[ ! -e "$tmp/home/.config/foo/foo.conf" ]
+
+echo 'old' > "$tmp/home/.config/kitty/kitty.conf"
+DOTFILES_HOME="$tmp/home" "$tmp/pkg/dotfiles" install --all >/dev/null
+cmp "$tmp/home/.config/kitty/kitty.conf" "$tmp/pkg/kitty/kitty.conf"
+ls "$tmp/home/.local/state/dotfiles/backups/"*/kitty/kitty.conf >/dev/null
+
+# Non-tty selection falls back to all rows.
+DOTFILES_HOME="$tmp/home" "$tmp/pkg/dotfiles" install </dev/null >/dev/null
+
+# Interactive toggle: unselect row 2, check that its path never appears.
+if command -v script >/dev/null 2>&1; then
+  picked=$(printf '2\n\n' | DOTFILES_HOME="$tmp/home" \
+    script -qec "$tmp/pkg/dotfiles install --dry-run" /dev/null)
+  case $picked in
+    *"would install foo"*)
+      echo "interactive selection failed: foo was still selected" >&2
+      exit 1
+      ;;
+  esac
+fi
+
+# Export captures live files, even when the repo copy is stale.
+echo 'live-only' > "$tmp/home/.config/foo/foo.conf"
+DOTFILES_HOME="$tmp/home" "$tmp/pkg/dotfiles" export "$tmp/live.tar.gz" --all >/dev/null
+tar -xOzf "$tmp/live.tar.gz" ./foo/foo.conf | grep -qx 'live-only'
+
+# Missing rows are skipped, not written to the package manifest.
+echo '~/.config/nope nope' >> "$tmp/pkg/manifest"
+DOTFILES_HOME="$tmp/home" "$tmp/pkg/dotfiles" export "$tmp/missing.tar.gz" --all >/dev/null
+if tar -xOzf "$tmp/missing.tar.gz" ./manifest | grep -q nope; then
+  echo "missing row leaked into package manifest" >&2
+  exit 1
+fi
+
+# Menu quits on 0.
+printf '0\n' | "$repo/dotfiles" menu >/dev/null
+
+# GUI builds its window and all entries.
+if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] \
+  && python3 -c 'import gi; gi.require_version("Gtk", "4.0")' 2>/dev/null; then
+  "$repo/dotfiles" gui --self-check >/dev/null
+fi
+
+# Preset feature stays reachable through the single entry point.
+"$repo/dotfiles" preset list | grep -q rounded-maple
+
+echo "dotfiles: ok"

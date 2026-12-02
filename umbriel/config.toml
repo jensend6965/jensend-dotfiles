@@ -13,7 +13,8 @@
 # Optional split configuration
 # https://docs.noctalia.dev/umbriel/configuration/#include
 [include]
-files = ["appearance.toml", "keybinds.toml", "window-rules.toml"]
+# Vespera: wrote include.files; hand edits are welcome.
+files = ["appearance.toml", "animation.toml", "keybinds.toml", "window-rules.toml", "workspaces.toml", "workspace-rules.toml", "layer-rules.toml"]
 
 [include.optional]
 files = ["noctalia.toml"]
@@ -24,14 +25,8 @@ files = ["noctalia.toml"]
 # https://docs.noctalia.dev/umbriel/configuration/#general
 #
 [general]
-autostart = [
-  "noctalia",
-  "kitty",
-  "fcitx5",
-  "steam",
-  "flatpak run com.discordapp.Discord",
-  "flatpak run org.jeffvli.feishin",
-]
+# Vespera: wrote general.autostart; hand edits are welcome.
+autostart = ["noctalia", "steam", "discord", "flatpak run com.spotify.Client"]
 xwayland = true
 # Sharp X11 apps and games on scaled outputs; they see physical resolutions.
 xwayland_native_resolution = true
@@ -77,20 +72,6 @@ focus_on_activate = true
 #
 [environment]
 QT_QPA_PLATFORMTHEME = "qt6ct"
-
-# ==============================================================================
-# Outputs
-# Outputs are machine-specific. Run `umbriel outputs` to find names and modes.
-# https://docs.noctalia.dev/umbriel/outputs/
-#
-[output.DP-2]
-mode = "2560x1080@200"
-workspaces = ["main", "chill", "game"]
-# position = [0, 0]
-# scale = 1.25
-# vrr = "fullscreen"
-# hdr = "auto"
-# sdr_transfer = "gamma22" # Or "srgb" for piecewise SDR decoding in HDR.
 
 # Optional title bar with modifier-free dragging and floating frame resizing.
 # [appearance.title_bar]
@@ -198,6 +179,12 @@ extent_presets = [0.333, 0.5, 0.667]
 
 [layout.scrolling]
 default_extent_fraction = 0.5
+# Vespera: wrote layout.scrolling.center_focused; hand edits are welcome.
+center_focused = "never"
+
+[layout.master]
+# Vespera: wrote layout.master.default_width_fraction; hand edits are welcome.
+default_width_fraction = 0.5
 # Center the window picked in the overview, as column-center would.
 # center_on_overview_select = true
 
@@ -247,6 +234,18 @@ blur_optimized = false
 enabled = true
 delay_ms = 500
 action = "overview-open"
+
+[output]
+
+[output.DP-2]
+
+[output.DP-2.layout]
+mode = "scrolling"
+
+[workspaces]
+# Vespera: wrote workspaces.empty_above; hand edits are welcome.
+empty_above = false
+
 
 # Window-rule opacity and blur fade on focus changes by default. Disable this
 # independently of border fades, or choose its own duration and curve.

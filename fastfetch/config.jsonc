@@ -1,13 +1,15 @@
 {
   "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json",
   "logo": {
-    "type": "small",
+    "type": "file",
+    "source": "~/.config/fastfetch/logo.txt",
     "color": {
       "1": "#7dcfff",
       "2": "#bb9af7"
     },
     "padding": {
-      "top": 1
+      "top": 1,
+      "left": 2
     }
   },
   "display": {

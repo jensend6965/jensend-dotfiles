@@ -1,0 +1,1083 @@
+#!/usr/bin/env python3
+"""GTK4 front end for ./dotfiles.
+
+Shows the configs in ~/.config, marks package contents, and can create or
+restore a package. Presets from ./presets are available in the same window.
+
+Run through the CLI:  ./dotfiles gui
+"""
+
+from __future__ import annotations
+
+import filecmp
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from datetime import datetime
+from pathlib import Path
+
+try:
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gio, GLib, Gtk
+except (ImportError, ValueError) as error:
+    print(f"dotfiles-gui: GTK4 Python bindings unavailable: {error}", file=sys.stderr)
+    raise SystemExit(3)
+
+REPO = Path(__file__).resolve().parents[1]
+CLI = REPO / "dotfiles"
+PRESET_TOOL = REPO / "scripts" / "preset"
+HOME = Path(os.environ.get("DOTFILES_HOME", Path.home())).expanduser()
+CONFIG = HOME / ".config"
+MANIFEST = Path(os.environ.get("DOTFILES_MANIFEST", REPO / "manifest")).expanduser()
+PRESET_CHOICE = (
+    Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "dotfiles" / "preset"
+)
+
+PRESET_FLAT_PATHS = {
+    "noctalia.toml": "noctalia/noctalia-config.toml",
+    "noctalia-config.toml": "noctalia/noctalia-config.toml",
+    "umbriel.toml": "umbriel/config.toml",
+    "kitty.conf": "kitty/kitty.conf",
+    "fastfetch.jsonc": "fastfetch/config.jsonc",
+    "fastfetch-logo.txt": "fastfetch/logo.txt",
+    "appearance.toml": "umbriel/appearance.toml",
+    "animation.toml": "umbriel/animation.toml",
+    "keybinds.toml": "umbriel/keybinds.toml",
+    "layer-rules.toml": "umbriel/layer-rules.toml",
+    "window-rules.toml": "umbriel/window-rules.toml",
+    "workspace-rules.toml": "umbriel/workspace-rules.toml",
+    "workspaces.toml": "umbriel/workspaces.toml",
+}
+PRESET_FLAT_APPS = {
+    name: Path(destination).parts[0]
+    for name, destination in PRESET_FLAT_PATHS.items()
+}
+PRESET_SKIP = {"README.md", "README", "description", ".gitkeep"}
+
+
+def human_size(size: int | None) -> str:
+    if size is None:
+        return ""
+    value = float(size)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if value < 1024 or unit == "GiB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return ""
+
+
+def read_manifest(path: Path = MANIFEST) -> list[tuple[str, str]]:
+    rows: list[tuple[str, str]] = []
+    try:
+        text = path.read_text()
+    except OSError:
+        return rows
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) >= 2:
+            rows.append((parts[0], parts[1]))
+    return rows
+
+
+class DotfilesGui:
+    def __init__(self, app: Gtk.Application, self_check: bool = False) -> None:
+        self.app = app
+        self.self_check = self_check
+        self.busy = False
+        self.package_mode = not (REPO / ".git").exists()
+        self.entries: list[dict] = []
+        self.row_data: dict[Gtk.ListBoxRow, dict] = {}
+        self.comparing_preset: str | None = None
+        self.sort_scheduled = False
+        self.preset_names: list[str] = []
+        self.active_preset: str | None = None
+        self.last_applied_preset: str | None = None
+        self.loading_presets = False
+        self.size_scan = 0
+
+        self.window = Gtk.ApplicationWindow(application=app)
+        self.window.set_title("dotfiles")
+        self.window.set_default_size(960, 760)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        outer.set_margin_top(12)
+        outer.set_margin_bottom(12)
+        outer.set_margin_start(12)
+        outer.set_margin_end(12)
+        self.window.set_child(outer)
+
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.summary = Gtk.Label(xalign=0, hexpand=True)
+        top.append(self.summary)
+        for label, callback in (
+            ("All", self.on_all),
+            ("None", self.on_none),
+            ("Rescan", self.refresh),
+            ("?", self.show_help),
+        ):
+            button = Gtk.Button(label=label)
+            button.connect("clicked", lambda _b, cb=callback: cb())
+            top.append(button)
+        outer.append(top)
+
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.listbox.set_sort_func(self.sort_rows)
+        scroll = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_child(self.listbox)
+        outer.append(scroll)
+
+        self.actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.create_button = Gtk.Button(label="Create package")
+        self.create_button.set_tooltip_text(
+            "Snapshot the checked live configs into one .tar.gz"
+        )
+        self.create_button.connect("clicked", lambda _b: self.on_export())
+        self.restore_button = Gtk.Button(label="Restore checked")
+        self.restore_button.set_tooltip_text(
+            "Copy checked configs from this package into ~/.config"
+        )
+        self.restore_button.connect("clicked", lambda _b: self.on_install())
+        self.load_button = Gtk.Button(label="Load package")
+        self.load_button.set_tooltip_text(
+            "Open a package and choose which configs to restore"
+        )
+        self.load_button.connect("clicked", lambda _b: self.on_import())
+        self.actions.append(self.create_button)
+        self.actions.append(self.restore_button)
+        self.actions.append(self.load_button)
+        self.create_button.set_visible(not self.package_mode)
+        self.restore_button.set_visible(self.package_mode)
+        outer.append(self.actions)
+
+        outer.append(Gtk.Separator())
+
+        preset_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        preset_row.append(Gtk.Label(label="Preset:", xalign=0))
+        self.preset_dropdown = Gtk.DropDown.new_from_strings(["none"])
+        self.preset_dropdown.set_hexpand(True)
+        self.preset_dropdown.connect("notify::selected", self.on_preset_selected)
+        preset_row.append(self.preset_dropdown)
+        self.preset_status = Gtk.Label(xalign=0)
+        preset_row.append(self.preset_status)
+        for label, callback in (
+            ("Save preset", self.on_preset_save),
+            ("Switch", self.on_preset_switch),
+            ("Diff", self.on_preset_diff),
+            ("Undo", self.on_preset_undo),
+        ):
+            button = Gtk.Button(label=label)
+            button.connect("clicked", lambda _b, cb=callback: cb())
+            preset_row.append(button)
+        outer.append(preset_row)
+
+        self.log_buffer = Gtk.TextBuffer()
+        self.log_view = Gtk.TextView(buffer=self.log_buffer)
+        self.log_view.set_editable(False)
+        self.log_view.set_monospace(True)
+        self.log_view.set_cursor_visible(False)
+        self.log_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        log_scroll = Gtk.ScrolledWindow()
+        log_scroll.set_min_content_height(150)
+        log_scroll.set_child(self.log_view)
+        outer.append(log_scroll)
+
+        self.refresh()
+        if self_check:
+            GLib.timeout_add(700, self.quit_self_check)
+
+    # ---- data -----------------------------------------------------------
+
+    def managed_rows(self, name: str) -> list[tuple[str, str]]:
+        prefix = f"~/.config/{name}"
+        return [
+            row
+            for row in read_manifest()
+            if row[0] == prefix or row[0].startswith(prefix + "/")
+        ]
+
+    def discover(self) -> list[dict]:
+        names: set[str] = set()
+
+        if self.package_mode:
+            for src, _dst in read_manifest():
+                prefix = "~/.config/"
+                if src.startswith(prefix):
+                    rest = src[len(prefix) :]
+                    if rest:
+                        names.add(rest.split("/", 1)[0])
+        else:
+            try:
+                for path in CONFIG.iterdir():
+                    if not path.name.startswith("."):
+                        names.add(path.name)
+            except OSError:
+                pass
+
+        entries: list[dict] = []
+        for name in sorted(names, key=str.lower):
+            path = CONFIG / name
+            entries.append(
+                {
+                    "name": name,
+                    "path": path,
+                    "src": f"~/.config/{name}",
+                    "rows": self.managed_rows(name) if self.package_mode else [],
+                    "exists": path.exists(),
+                }
+            )
+        return entries
+
+    # ---- UI -------------------------------------------------------------
+
+    def log(self, text: str) -> None:
+        buffer = self.log_buffer
+        if buffer.get_char_count():
+            buffer.insert(buffer.get_end_iter(), "\n")
+        buffer.insert(buffer.get_end_iter(), text)
+        self.log_view.scroll_to_iter(buffer.get_end_iter(), 0.0, False, 0, 0)
+
+    def refresh(self) -> None:
+        first = not self.entries
+        checked = {
+            entry["name"]
+            for entry in self.entries
+            if entry.get("check") and entry["check"].get_active()
+        }
+        self.entries = self.discover()
+        self.build_list()
+        if not first:
+            for entry in self.entries:
+                entry["check"].set_active(entry["name"] in checked)
+        self.load_presets()
+        self.update_summary()
+
+    def build_list(self) -> None:
+        while (child := self.listbox.get_first_child()) is not None:
+            self.listbox.remove(child)
+        self.row_data.clear()
+
+        for entry in self.entries:
+            row = Gtk.ListBoxRow()
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            box.set_margin_top(4)
+            box.set_margin_bottom(4)
+            box.set_margin_start(6)
+            box.set_margin_end(6)
+
+            check = Gtk.CheckButton()
+            check.set_active(self.package_mode)
+            check.connect("toggled", self.on_check_toggled)
+            entry["check"] = check
+            box.append(check)
+
+            name = Gtk.Label(label=entry["name"], xalign=0, hexpand=True)
+            name.set_tooltip_text(str(entry["path"]))
+            box.append(name)
+
+            status_label = Gtk.Label(xalign=1)
+            entry["status_label"] = status_label
+            box.append(status_label)
+
+            size_label = Gtk.Label(xalign=1, width_chars=9)
+            entry["size_label"] = size_label
+            box.append(size_label)
+
+            row.set_child(box)
+            self.row_data[row] = entry
+            self.listbox.append(row)
+
+        self.update_change_marks()
+        self.scan_sizes()
+
+    def sort_rows(self, first: Gtk.ListBoxRow, second: Gtk.ListBoxRow) -> int:
+        a = self.row_data.get(first)
+        b = self.row_data.get(second)
+        if a is None or b is None:
+            return 0
+        key_a = (0 if a["check"].get_active() else 1, a["name"].lower())
+        key_b = (0 if b["check"].get_active() else 1, b["name"].lower())
+        return (key_a > key_b) - (key_a < key_b)
+
+    def on_check_toggled(self, _check: Gtk.CheckButton) -> None:
+        if self.sort_scheduled:
+            return
+        self.sort_scheduled = True
+        GLib.idle_add(self.resort)
+
+    def resort(self) -> bool:
+        self.sort_scheduled = False
+        self.listbox.invalidate_sort()
+        return False
+
+    def update_summary(self) -> None:
+        if self.package_mode:
+            text = f"{len(self.entries)} config(s) in package"
+            missing = len([e for e in self.entries if not e["exists"]])
+            if missing:
+                text += f" · {missing} missing in ~/.config"
+        else:
+            text = f"{len(self.entries)} entries in {CONFIG}"
+        self.summary.set_text(text)
+
+    def scan_sizes(self) -> None:
+        self.size_scan += 1
+        scan = self.size_scan
+        paths = [(e["name"], str(e["path"])) for e in self.entries if e["exists"]]
+        if not paths:
+            return
+
+        def work() -> None:
+            results: dict[str, int] = {}
+            try:
+                command = ["du", "-sb", "--"] + [path for _name, path in paths]
+                output = subprocess.run(
+                    command, capture_output=True, text=True, check=False
+                ).stdout
+                for line in output.splitlines():
+                    size, _, path = line.partition("\t")
+                    if path:
+                        results[Path(path).name] = int(size)
+            except (OSError, ValueError):
+                pass
+            GLib.idle_add(self.apply_sizes, scan, results)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def apply_sizes(self, scan: int, results: dict[str, int]) -> bool:
+        if scan != self.size_scan:
+            return False
+        for entry in self.entries:
+            label = entry.get("size_label")
+            if label is None:
+                continue
+            size = results.get(entry["name"])
+            entry["size"] = size
+            if size is None:
+                continue
+            text = human_size(size)
+            if size >= 100 * 1024 * 1024:
+                label.set_markup(f'<span foreground="#c01c28">{text}</span>')
+            elif size >= 20 * 1024 * 1024:
+                label.set_markup(f'<span foreground="#c88800">{text}</span>')
+            else:
+                label.set_text(text)
+        return False
+
+    def selected(self) -> list[dict]:
+        return [e for e in self.entries if e.get("check") and e["check"].get_active()]
+
+    def rows_for(self, entries: list[dict]) -> list[tuple[str, str]]:
+        rows: list[tuple[str, str]] = []
+        for entry in entries:
+            if self.package_mode:
+                rows.extend(self.managed_rows(entry["name"]))
+            else:
+                rows.append((entry["src"], entry["name"]))
+        seen: set[tuple[str, str]] = set()
+        unique = []
+        for row in rows:
+            if row not in seen:
+                seen.add(row)
+                unique.append(row)
+        return unique
+
+    # ---- actions --------------------------------------------------------
+
+    def run_task(self, description: str, task, on_done=None) -> None:
+        if self.busy:
+            return
+        self.busy = True
+        self.actions.set_sensitive(False)
+        self.log(description)
+
+        def work() -> None:
+            code = 1
+            output = ""
+            try:
+                output = task() or ""
+                code = 0
+            except Exception as error:  # noqa: BLE001 - report any copy failure in the log
+                output = str(error)
+            GLib.idle_add(self.finish, output, code, on_done)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def run_cmd(self, command: list[str], env: dict | None = None, on_done=None) -> None:
+        if self.busy:
+            return
+        self.busy = True
+        self.actions.set_sensitive(False)
+        self.log("$ " + shlex.join(command))
+
+        def work() -> None:
+            code = 1
+            output = ""
+            cleanup = None
+            try:
+                if env and env.get("_CLEANUP"):
+                    cleanup = env.pop("_CLEANUP")
+                result = subprocess.run(
+                    command, capture_output=True, text=True, env=env, check=False
+                )
+                code = result.returncode
+                output = (result.stdout or "") + (result.stderr or "")
+            except OSError as error:
+                output = str(error)
+            if cleanup:
+                shutil.rmtree(cleanup, ignore_errors=True)
+            GLib.idle_add(self.finish, output.strip(), code, on_done)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def finish(self, output: str, code: int, on_done) -> bool:
+        if output:
+            self.log(output)
+        self.log(f"exit {code}")
+        self.busy = False
+        self.actions.set_sensitive(True)
+        if on_done is not None:
+            on_done()
+        return False
+
+    def run_manifest(self, command: list[str], rows: list[tuple[str, str]], on_done=None) -> None:
+        directory = tempfile.mkdtemp(prefix="dotfiles-gui-")
+        path = Path(directory) / "manifest"
+        path.write_text("\n".join(f"{src} {dst}" for src, dst in rows) + "\n")
+        env = os.environ.copy()
+        env["DOTFILES_MANIFEST"] = str(path)
+        env["_CLEANUP"] = directory
+        self.run_cmd(command, env=env, on_done=on_done)
+
+    def on_install(self) -> None:
+        rows = [
+            row for row in self.rows_for(self.selected())
+            if (REPO / row[1]).exists()
+        ]
+        if not rows:
+            self.log("Nothing to restore: checked configs are not in this package.")
+            return
+        self.confirm(
+            "Restore checked configs?",
+            "Checked configs from this package will replace files in ~/.config. "
+            "Existing files are backed up first.",
+            lambda: self.run_manifest(
+                ["bash", str(CLI), "install", "--all"], rows, on_done=self.refresh
+            ),
+        )
+
+    def on_export(self) -> None:
+        selected = self.selected()
+        if not selected:
+            self.log("Check the configs to put in the package first.")
+            return
+        rows = self.rows_for(selected)
+        if not rows:
+            self.log("No files to export for the checked configs.")
+            return
+
+        dialog = Gtk.FileDialog()
+        dialog.set_title("Create package")
+        dialog.set_initial_name(f"dotfiles-{datetime.now():%Y%m%d-%H%M%S}.tar.gz")
+        dialog.set_initial_folder(Gio.File.new_for_path(str(HOME)))
+
+        def done(source: Gtk.FileDialog, result) -> None:
+            try:
+                target = source.save_finish(result)
+            except GLib.Error:
+                return
+            if target is None or target.get_path() is None:
+                return
+            path = target.get_path()
+            self.run_manifest(
+                ["bash", str(CLI), "export", path, "--all"], rows, on_done=self.refresh
+            )
+
+        dialog.save(self.window, None, done)
+
+    def on_import(self) -> None:
+        if self.busy:
+            self.log("Wait for the current action to finish.")
+            return
+        dialog = Gtk.FileDialog()
+        dialog.set_title("Load package")
+        dialog.set_initial_folder(Gio.File.new_for_path(str(HOME)))
+        archive = Gtk.FileFilter()
+        archive.set_name("Archives")
+        archive.add_pattern("*.tar.gz")
+        archive.add_pattern("*.tgz")
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(archive)
+        dialog.set_filters(filters)
+        dialog.set_default_filter(archive)
+
+        def done(source: Gtk.FileDialog, result) -> None:
+            try:
+                target = source.open_finish(result)
+            except GLib.Error:
+                return
+            if target is None or target.get_path() is None:
+                return
+            self.load_package(target.get_path())
+
+        dialog.open(self.window, None, done)
+
+    def load_package(self, archive: str) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="dotfiles-package-"))
+        try:
+            result = subprocess.run(
+                ["tar", "-xzf", archive, "-C", str(tmp)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError as error:
+            shutil.rmtree(tmp, ignore_errors=True)
+            self.log(f"cannot read package: {error}")
+            return
+        if result.returncode != 0:
+            message = (result.stderr or result.stdout).strip()
+            shutil.rmtree(tmp, ignore_errors=True)
+            self.log(f"cannot read package: {message}")
+            return
+
+        script = tmp / "dotfiles"
+        manifest = tmp / "manifest"
+        if not script.is_file() or not manifest.is_file():
+            shutil.rmtree(tmp, ignore_errors=True)
+            self.log("package is incomplete: no dotfiles script or config list")
+            return
+
+        rows = [
+            (src, dst)
+            for src, dst in read_manifest(manifest)
+            if (tmp / dst).exists()
+        ]
+        if not rows:
+            shutil.rmtree(tmp, ignore_errors=True)
+            self.log("package contains no config files")
+            return
+
+        presets = self.import_package_presets(tmp / "presets")
+        self.show_package_dialog(Path(archive).name, tmp, rows, presets)
+
+    def import_package_presets(self, source: Path) -> int:
+        if not source.is_dir():
+            return 0
+        destination = REPO / "presets"
+        loaded = 0
+        try:
+            destination.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            self.log(f"cannot create presets directory: {error}")
+            return 0
+        for directory in sorted(source.iterdir()):
+            if not directory.is_dir():
+                continue
+            try:
+                shutil.copytree(
+                    directory, destination / directory.name, dirs_exist_ok=True
+                )
+            except OSError as error:
+                self.log(f"cannot load preset {directory.name}: {error}")
+                continue
+            loaded += 1
+        if loaded:
+            self.load_presets()
+            self.log(f"loaded {loaded} preset(s) from package")
+        return loaded
+
+    def show_package_dialog(
+        self, label: str, tmp: Path, rows: list[tuple[str, str]], presets: int = 0
+    ) -> None:
+        dialog = Gtk.Dialog(
+            title=f"Load {label}", transient_for=self.window, modal=True
+        )
+        dialog.set_default_size(720, 520)
+        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dialog.add_button("Restore checked", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+
+        area = dialog.get_content_area()
+        area.set_spacing(8)
+        area.set_margin_top(12)
+        area.set_margin_bottom(12)
+        area.set_margin_start(12)
+        area.set_margin_end(12)
+
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        summary = f"{len(rows)} config(s) in package"
+        if presets:
+            summary += f" · {presets} preset(s) added"
+        header.append(Gtk.Label(label=summary, xalign=0, hexpand=True))
+        all_button = Gtk.Button(label="All")
+        none_button = Gtk.Button(label="None")
+        header.append(all_button)
+        header.append(none_button)
+        area.append(header)
+
+        note = Gtk.Label(
+            label="Check what to restore. Existing files are backed up first. "
+            "Only load packages you made.",
+            xalign=0,
+        )
+        note.set_wrap(True)
+        area.append(note)
+
+        scroll = Gtk.ScrolledWindow(vexpand=True)
+        listbox = Gtk.ListBox()
+        listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        scroll.set_child(listbox)
+        area.append(scroll)
+
+        checks: list[tuple[Gtk.CheckButton, str, str]] = []
+        for src, dst in rows:
+            row = Gtk.ListBoxRow()
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            box.set_margin_top(4)
+            box.set_margin_bottom(4)
+            box.set_margin_start(6)
+            box.set_margin_end(6)
+            check = Gtk.CheckButton()
+            check.set_active(True)
+            src_label = Gtk.Label(label=src, xalign=0, hexpand=True)
+            dst_label = Gtk.Label(label=dst, xalign=1)
+            box.append(check)
+            box.append(src_label)
+            box.append(dst_label)
+            row.set_child(box)
+            listbox.append(row)
+            checks.append((check, src, dst))
+
+        def set_all(active: bool) -> None:
+            for check, _src, _dst in checks:
+                check.set_active(active)
+
+        all_button.connect("clicked", lambda _button: set_all(True))
+        none_button.connect("clicked", lambda _button: set_all(False))
+
+        def response(source: Gtk.Dialog, response_id: int) -> None:
+            if response_id != Gtk.ResponseType.OK:
+                source.destroy()
+                shutil.rmtree(tmp, ignore_errors=True)
+                return
+            chosen = [(src, dst) for check, src, dst in checks if check.get_active()]
+            if not chosen:
+                note.set_text("Select at least one config.")
+                return
+            path = tmp / "manifest.selected"
+            try:
+                path.write_text(
+                    "\n".join(f"{src} {dst}" for src, dst in chosen) + "\n"
+                )
+            except OSError as error:
+                note.set_text(f"cannot write selection: {error}")
+                return
+            source.destroy()
+            env = os.environ.copy()
+            env["DOTFILES_MANIFEST"] = str(path)
+            env["_CLEANUP"] = str(tmp)
+            self.run_cmd(
+                ["bash", str(tmp / "dotfiles"), "install", "--all"],
+                env=env,
+                on_done=self.refresh,
+            )
+
+        dialog.connect("response", response)
+        dialog.present()
+
+    # ---- presets --------------------------------------------------------
+
+    def load_presets(self) -> None:
+        previous = self.preset_name()
+        root = REPO / "presets"
+        self.preset_names = (
+            sorted(path.name for path in root.iterdir() if path.is_dir())
+            if root.is_dir()
+            else []
+        )
+        self.loading_presets = True
+        self.preset_dropdown.set_model(
+            Gtk.StringList.new(["— choose preset —", *self.preset_names])
+        )
+
+        active = self.detect_active()
+        self.active_preset = active
+        chosen = None
+        if previous in self.preset_names:
+            chosen = previous
+        elif active in self.preset_names:
+            chosen = active
+        elif self.saved_choice() in self.preset_names:
+            chosen = self.saved_choice()
+        if chosen is not None:
+            self.preset_dropdown.set_selected(self.preset_names.index(chosen) + 1)
+        else:
+            self.preset_dropdown.set_selected(0)
+        self.loading_presets = False
+
+        if active:
+            self.preset_status.set_markup(
+                '<span foreground="#888888">active: '
+                + GLib.markup_escape_text(active)
+                + "</span>"
+            )
+        else:
+            self.preset_status.set_markup(
+                '<span foreground="#888888">active: unknown</span>'
+            )
+
+        if chosen is not None and chosen != self.last_applied_preset:
+            self.apply_preset_selection(chosen)
+
+        self.comparing_preset = chosen
+        self.update_change_marks()
+
+    def preset_file_map(self, name: str) -> dict[str, list[tuple[Path, Path]]]:
+        root = REPO / "presets" / name
+        mapping: dict[str, list[tuple[Path, Path]]] = {}
+        if not root.is_dir():
+            return mapping
+        for path in root.rglob("*"):
+            if not path.is_file():
+                continue
+            relative = path.relative_to(root)
+            if any(part.startswith(".") for part in relative.parts):
+                continue
+            if len(relative.parts) == 1:
+                if relative.name in PRESET_SKIP:
+                    continue
+                destination = Path(PRESET_FLAT_PATHS.get(relative.name, relative.name))
+                app = PRESET_FLAT_APPS.get(relative.name, relative.name)
+            else:
+                destination = relative
+                app = relative.parts[0]
+            mapping.setdefault(app, []).append((path, CONFIG / destination))
+        return mapping
+
+    def entry_changed(
+        self, entry: dict, mapping: dict[str, list[tuple[Path, Path]]]
+    ) -> bool:
+        files = mapping.get(entry["name"])
+        if not files:
+            return False
+        for source, target in files:
+            try:
+                source_stat = source.stat()
+                if not target.is_file() or source_stat.st_size != target.stat().st_size:
+                    return True
+                if source_stat.st_size > 1024 * 1024:
+                    # ponytail: mtime check for big files, content check for configs
+                    if source_stat.st_mtime_ns != target.stat().st_mtime_ns:
+                        return True
+                elif not filecmp.cmp(source, target, shallow=False):
+                    return True
+            except OSError:
+                return True
+        return False
+
+    def update_change_marks(self) -> None:
+        name = self.comparing_preset
+        mapping = self.preset_file_map(name) if name else {}
+        for entry in self.entries:
+            label = entry.get("status_label")
+            if label is None:
+                continue
+            parts: list[str] = []
+            tips: list[str] = []
+            if not entry["exists"]:
+                parts.append('<span foreground="#c01c28">missing in ~/.config</span>')
+            elif name and entry["name"] in mapping:
+                if self.entry_changed(entry, mapping):
+                    parts.append('<span foreground="#c88800">~</span>')
+                    tips.append(f"live config differs from preset {name}")
+                else:
+                    tips.append(f"live config matches preset {name}")
+            label.set_markup(" ".join(parts))
+            label.set_tooltip_text("; ".join(tips) if tips else None)
+
+    def preset_apps(self, name: str) -> set[str]:
+        return set(self.preset_file_map(name))
+
+    def apply_preset_selection(self, name: str) -> None:
+        apps = self.preset_apps(name)
+        if not apps:
+            return
+        available = {entry["name"] for entry in self.entries}
+        for entry in self.entries:
+            entry["check"].set_active(entry["name"] in apps)
+        self.last_applied_preset = name
+        self.log(f"preset {name}: checked {len(apps & available)} config(s)")
+        missing = sorted(apps - available)
+        if missing:
+            self.log("preset also contains, not in this list: " + ", ".join(missing))
+
+    def detect_active(self) -> str | None:
+        if not PRESET_TOOL.is_file():
+            return None
+        result = subprocess.run(
+            [str(PRESET_TOOL), "current"], capture_output=True, text=True, check=False
+        )
+        current = result.stdout.strip()
+        if current in self.preset_names:
+            return current
+        for name in self.preset_names:
+            diff = subprocess.run(
+                [str(PRESET_TOOL), "diff", name],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            lines = [line.strip() for line in diff.stdout.splitlines() if line.strip()]
+            if lines and lines[-1] == "already matches":
+                return name
+        return None
+
+    def preset_name(self) -> str | None:
+        index = self.preset_dropdown.get_selected()
+        if index == Gtk.INVALID_LIST_POSITION or index < 1 or index > len(self.preset_names):
+            return None
+        return self.preset_names[index - 1]
+
+    def saved_choice(self) -> str | None:
+        try:
+            return PRESET_CHOICE.read_text().strip() or None
+        except OSError:
+            return None
+
+    def on_preset_selected(self, _dropdown: Gtk.DropDown, _param) -> None:
+        if self.loading_presets:
+            return
+        name = self.preset_name()
+        if name is None:
+            self.comparing_preset = None
+            self.update_change_marks()
+            return
+        try:
+            PRESET_CHOICE.parent.mkdir(parents=True, exist_ok=True)
+            PRESET_CHOICE.write_text(name + "\n")
+        except OSError:
+            pass
+        self.comparing_preset = name
+        self.apply_preset_selection(name)
+        self.update_change_marks()
+
+    def on_preset_save(self) -> None:
+        selected = self.selected()
+        if not selected:
+            self.log("Check the configs to include in the preset first.")
+            return
+        rows = self.rows_for(selected)
+        if not rows:
+            self.log("No files to save for the checked configs.")
+            return
+
+        dialog = Gtk.Dialog(
+            title="Save checked as preset", transient_for=self.window, modal=True
+        )
+        dialog.set_default_size(440, -1)
+        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dialog.add_button("Save", Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.OK)
+        area = dialog.get_content_area()
+        area.set_spacing(8)
+        area.set_margin_top(12)
+        area.set_margin_bottom(12)
+        area.set_margin_start(12)
+        area.set_margin_end(12)
+        area.append(Gtk.Label(label="Preset name:", xalign=0))
+        name_entry = Gtk.Entry()
+        name_entry.set_text("my-preset")
+        name_entry.set_activates_default(True)
+        area.append(name_entry)
+        area.append(
+            Gtk.Label(
+                label=f"{len(rows)} file(s) from {len(selected)} checked config(s).",
+                xalign=0,
+            )
+        )
+
+        def response(source: Gtk.Dialog, response_id: int) -> None:
+            name = name_entry.get_text().strip()
+            source.destroy()
+            if response_id != Gtk.ResponseType.OK:
+                return
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
+                self.log("preset name: letters, digits, dot, dash, underscore only")
+                return
+            self.save_preset(name, rows)
+
+        dialog.connect("response", response)
+        dialog.present()
+
+    def save_preset(self, name: str, rows: list[tuple[str, str]]) -> None:
+        destination = REPO / "presets" / name
+        if destination.exists():
+            self.confirm(
+                f"Update preset {name}?",
+                "Same-named files are overwritten. Extra files from the old preset stay.",
+                lambda: self.copy_preset(name, rows),
+            )
+        else:
+            self.copy_preset(name, rows)
+
+    def copy_preset(self, name: str, rows: list[tuple[str, str]]) -> None:
+        destination = REPO / "presets" / name
+
+        def work() -> str:
+            copied = 0
+            skipped = 0
+            destination.mkdir(parents=True, exist_ok=True)
+            for src, _dst in rows:
+                relative = Path(src[2:]) if src.startswith("~/") else None
+                try:
+                    target_rel = relative.relative_to(".config") if relative else None
+                except ValueError:
+                    target_rel = None
+                if target_rel is None:
+                    skipped += 1
+                    continue
+                source = HOME / relative
+                target = destination / target_rel
+                if not source.exists():
+                    skipped += 1
+                    continue
+                if source.is_dir():
+                    shutil.copytree(source, target, dirs_exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, target)
+                copied += 1
+            message = f"saved {copied} config(s) to {destination}"
+            if skipped:
+                message += f"; {skipped} missing or outside ~/.config skipped"
+            return message
+
+        self.run_task(
+            f"save preset {name}", work, on_done=lambda: self.after_preset_save(name)
+        )
+
+    def after_preset_save(self, name: str) -> None:
+        self.load_presets()
+        if name in self.preset_names:
+            self.preset_dropdown.set_selected(self.preset_names.index(name) + 1)
+            if self.active_preset != name:
+                self.preset_status.set_markup(
+                    '<span foreground="#c88800">selected: '
+                    + GLib.markup_escape_text(name)
+                    + " (not active)</span>"
+                )
+
+    def on_preset_switch(self) -> None:
+        name = self.preset_name()
+        if name is None:
+            self.log("No preset selected.")
+            return
+        self.confirm(
+            f"Switch to preset {name}?",
+            "Live config files will be replaced. The preset tool keeps a backup.",
+            lambda: self.run_cmd(
+                [str(PRESET_TOOL), "use", name], on_done=self.load_presets
+            ),
+        )
+
+    def on_preset_diff(self) -> None:
+        name = self.preset_name()
+        if name is None:
+            self.log("No preset selected.")
+            return
+        self.run_cmd([str(PRESET_TOOL), "diff", name])
+
+    def on_preset_undo(self) -> None:
+        self.confirm(
+            "Undo the last preset switch?",
+            "Files are restored from the last preset backup.",
+            lambda: self.run_cmd([str(PRESET_TOOL), "undo"], on_done=self.load_presets),
+        )
+
+    # ---- helpers --------------------------------------------------------
+
+    def show_help(self) -> None:
+        dialog = Gtk.AlertDialog()
+        dialog.set_message("How the workflow works")
+        dialog.set_detail(
+            "Old machine:\n"
+            "1. Check the configs to move.\n"
+            "2. Create package.\n"
+            "3. Copy the .tar.gz file to the new machine.\n"
+            "\n"
+            "New machine:\n"
+            "1. Extract it: mkdir ~/dotfiles-restore && tar -xzf FILE -C ~/dotfiles-restore\n"
+            "2. Run ~/dotfiles-restore/dotfiles.\n"
+            "3. Check the configs, then Restore checked.\n"
+            "\n"
+            "If the app is already open, Load package opens the same checklist. "
+            "Presets are included in the package, and loading it adds them to "
+            "the preset row. Choosing a preset checks its configs in the list. "
+            "No git clone or network access is needed."
+        )
+        dialog.set_buttons(["OK"])
+        dialog.show(self.window)
+
+    def confirm(self, message: str, detail: str, callback) -> None:
+        dialog = Gtk.AlertDialog()
+        dialog.set_message(message)
+        dialog.set_detail(detail)
+        dialog.set_buttons(["Cancel", "Continue"])
+        dialog.set_cancel_button(0)
+        dialog.set_default_button(0)
+
+        def done(source: Gtk.AlertDialog, result) -> None:
+            try:
+                choice = source.choose_finish(result)
+            except GLib.Error:
+                return
+            if choice == 1:
+                callback()
+
+        dialog.choose(self.window, None, done)
+
+    def on_all(self) -> None:
+        for entry in self.entries:
+            entry["check"].set_active(True)
+
+    def on_none(self) -> None:
+        for entry in self.entries:
+            entry["check"].set_active(False)
+
+    def quit_self_check(self) -> bool:
+        print("gui: ok", flush=True)
+        self.app.quit()
+        return False
+
+
+def main() -> int:
+    self_check = "--self-check" in sys.argv
+    app_id = (
+        f"io.github.jensend.dotfiles.check{os.getpid()}"
+        if self_check
+        else "io.github.jensend.dotfiles"
+    )
+    app = Gtk.Application(application_id=app_id)
+
+    def activate(application: Gtk.Application) -> None:
+        gui = DotfilesGui(application, self_check)
+        gui.window.present()
+
+    app.connect("activate", activate)
+    return app.run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

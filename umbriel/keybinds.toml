@@ -11,8 +11,8 @@
 "Alt+Tab" = "spawn noctalia msg window-switcher hold all"
 "Mod+Shift+S" = "spawn noctalia msg screenshot-region"
 "Mod+T" = { action = "spawn kitty", repeat = false }
-"Mod+E" = { action = "spawn nautilus", repeat = false }
-"Mod+B" = { action = "spawn zen", repeat = false }
+"Mod+E" = { action = "spawn luciole", repeat = false }
+"Mod+B" = { action = "spawn flatpak run app.zen_browser.zen", repeat = false }
 "Mod+Q" = { action = "window-close", repeat = false }
 "Mod+Escape" = "session-quit"
 "Mod+Shift+Escape" = { action = "shortcuts-inhibit-toggle", allow_when_inhibited = true, repeat = false }
@@ -62,9 +62,8 @@
 "Mod+W" = { action = "column-toggle-tabbed", repeat = false }
 "Mod+Alt+Right" = "column-focus-tab-next"
 "Mod+Alt+Left" = "column-focus-tab-previous"
-"Mod+WheelUp" = "window-focus-left"
-"Mod+WheelDown" = "window-focus-right"
-"Mod+O" = { action = "overview-toggle", repeat = false }
+# Vespera: wrote keybind Mod+Shift+Tab; hand edits are welcome.
+"Mod+Shift+Tab" = { action = "overview-toggle", repeat = false }
 
 # Workspaces
 # Move the whole workspace, retaining its name, layout, and windows.
@@ -95,3 +94,7 @@
 "Mod+Space" = "scratchpad-toggle"
 "Mod+Ctrl+Space" = { action = "window-restore-from-scratchpad", repeat = false }
 "Mod+Tab" = "scratchpad-focus-next"
+# Vespera: wrote keybind Mod+C; hand edits are welcome.
+"Mod+C" = "window-center"
+# Vespera: wrote keybind Mod+Shift+U; hand edits are welcome.
+"Mod+Shift+U" = "layout-master-count-increase"

@@ -1,0 +1,32 @@
+# ==============================================================================
+# Appearance
+# Blur uses a smaller radius than the built-in default.
+# https://docs.noctalia.dev/umbriel/appearance/
+#
+
+[appearance]
+prefer_no_csd = true
+corner_radius = 12
+border_width = 3
+drag_opacity = 0.75
+opaque_fullscreen = true
+
+[appearance.blur]
+enabled = true
+optimized = false
+passes = 2
+# Vespera: wrote appearance.blur.radius; hand edits are welcome.
+radius = 8
+# Vespera: wrote appearance.blur.noise; hand edits are welcome.
+noise = 0.0
+# Vespera: wrote appearance.blur.brightness; hand edits are welcome.
+brightness = 0.8
+# Vespera: wrote appearance.blur.contrast; hand edits are welcome.
+contrast = 0.8
+saturation = 1.1
+
+[appearance.shadow]
+enabled = true
+softness = 10
+offset_x = 2
+offset_y = 2
